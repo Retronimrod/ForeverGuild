@@ -7,6 +7,7 @@ local L = addon.L
 local events = addon.events
 local UI = {}
 addon.eventsUI = UI
+local view -- the Groups & events view, built by UI.build
 
 local DAY = 86400
 local GOLD, MUTED, GREEN, RED, LIGHT = { 1, .82, .24 }, { .62, .57, .50 }, { .45, .86, .45 }, { 1, .45, .35 }, { .93, .87, .74 }
@@ -209,7 +210,11 @@ end
 
 function UI.targetName(ctx, target)
     if target.k == "t" then return target.text end
-    if target.k == "f" then return L["%s · goal: %s"]:format(target.text, UI.standingLabel(target.standing)) end
+    if target.k == "f" then
+        -- The faction ID is language independent; the name is shown in this client's language.
+        local name = target.id and target.id > 0 and ctx.factionName and ctx.factionName(target.id) or target.text
+        return L["%s · goal: %s"]:format(name, UI.standingLabel(target.standing))
+    end
     if target.k == "q" then
         local title = C_QuestLog and C_QuestLog.GetTitleForQuestID and C_QuestLog.GetTitleForQuestID(target.id)
         return title or L["Quest #%d"]:format(target.id)
@@ -248,7 +253,8 @@ function UI.collect(ctx)
     local function eligible(name) return ctx.isMember(name) end
     local shownLegacy = {}
     for id, ev in pairs(events.all(guild)) do
-        if not ev.stub and (ctx.isMember(ev.owner) or ev.owner == ctx.player()) and not ctx.hidden(ev) then
+        if not ev.stub and (ctx.isMember(ev.owner) or events.same(ev.owner, ctx.player())) and not ctx.hidden(ev)
+            and UI.ownerAllowed(ctx, ev) then
             ev.id, ev.kind = id, "event"
             ev.rosterCache = events.roster(ev, eligible)
             ev.freeCount = events.free(ev, ev.rosterCache.counts)
@@ -292,9 +298,9 @@ end
 -- Own status in an event: entry from the roster, or "organizer".
 function UI.myStatus(ctx, ev)
     local me = ctx.player()
-    if ev.owner == me then return "organizer" end
+    if events.same(ev.owner, me) then return "organizer" end
     for _, entry in ipairs(ev.rosterCache and ev.rosterCache.entries or {}) do
-        if entry.name == me then return entry.status, entry end
+        if events.same(entry.name, me) then return entry.status, entry end
     end
 end
 
@@ -441,7 +447,8 @@ function UI.received(ctx, notes)
         local ev = note.ev
         local key = ("%s:%s:%s:%s"):format(note.code, events.id(ev.owner, ev.token), note.member or "", tostring(note.rev))
         if note.code == "new" then
-            if ev.owner ~= me and events.active(ev, now) and ctx.isMember(ev.owner) and not ctx.hidden(ev) then
+            if not events.same(ev.owner, me) and events.active(ev, now) and ctx.isMember(ev.owner) and not ctx.hidden(ev)
+                and UI.ownerAllowed(ctx, ev) then
                 local level = ctx.myLevel()
                 local fits = not ((ev.minLevel and level < ev.minLevel) or (ev.maxLevel and level > ev.maxLevel))
                 if fits or not UI.setting("fitsOnly") then UI.notify(ctx, "new", ev, nil, "new:" .. events.id(ev.owner, ev.token)) end
@@ -456,7 +463,32 @@ function UI.received(ctx, notes)
             UI.notify(ctx, note.code, ev, nil, key)
         end
     end
+    UI.changed(ctx, "received")
+end
+
+-- Everything that shows events: overview, calendar, my sign-ups, my events, detail view
+-- (one render of the Groups & events view), the badge and the guild roster's next events.
+function UI.changed(ctx, reason)
     UI.refresh()
+    UI.updateBadge(ctx)
+    if ctx.refreshMain then ctx.refreshMain() end
+    UI.updateSyncButton(ctx)
+    if ctx.clock and ctx.guild and ctx.guild() then
+        -- One entry per second is enough for the diagnostics (a forwarded event has many packets).
+        local log, at = events.persist.log, ctx.clock()
+        local last = log[#log]
+        if not (last and last.d == "U" and last.t == at) then
+            events.log({ t = at, d = "U", m = "views refreshed (" .. tostring(reason) .. ")"
+                .. ((view and view:IsVisible()) and "" or ", event window closed") })
+        end
+    end
+end
+
+-- An event is shown only while its organizer may post events (checked with the current
+-- rights, so data received before a rights update is not lost).
+function UI.ownerAllowed(ctx, ev)
+    if not ctx.ownerMayPost then return true end
+    return events.same(ev.owner, ctx.player()) or ctx.ownerMayPost(ev.owner)
 end
 
 -- Organizer: apply automatic decisions and send them right away.
@@ -473,7 +505,7 @@ function UI.tick(ctx)
     if not guild or not ctx.ready() then return end
     if not sessionAsked then
         sessionAsked = true
-        ctx.send("EQ")
+        if not events.session.sync.requestAt then UI.requestSync(ctx, false) end
     end
     for _, ev in pairs(events.all(guild)) do
         if not ev.stub and events.mayManage(ev, me) and events.active(ev, now) then
@@ -497,6 +529,159 @@ function UI.tick(ctx)
     UI.updateBadge(ctx)
 end
 
+-- Event synchronization ----------------------------------------------------------------------------------------
+local SYNC_STATUS = {
+    idle = "Ready", ok = "Synchronized", waiting = "Waiting for answers from guild members ...",
+    sending = "Sending (%d packets queued)", incomplete = "Incomplete – waiting for missing event data",
+    noreply = "No answer – no reachable guild member with a current ForeverGuild",
+    failed = "The request could not be sent – it is repeated automatically",
+}
+
+-- Same logic for login, the guild sync and the button.
+function UI.requestSync(ctx, manual)
+    local guild = ctx.guild()
+    if not guild or not ctx.ready() then
+        UI.syncNote = manual and L["The guild channel is not ready yet."] or nil
+        return false
+    end
+    local ok, why = events.requestSync(guild, ctx.player(), ctx.clock(), manual)
+    UI.syncNote = (manual and why == "recent") and L["A sync was requested less than 20 seconds ago."] or nil
+    if ok then UI.pump(ctx, true) end
+    UI.updateSyncButton(ctx)
+    return ok
+end
+
+-- About once per second while there is something to send, answer or wait for.
+local lastSyncState
+function UI.pump(ctx, force)
+    if not force and not events.busy() then return end
+    local guild = ctx.guild()
+    if not guild or not ctx.ready() then return end
+    events.pump(guild, ctx.player(), ctx.clock(), ctx.send)
+    local state = events.syncStatus(guild, ctx.player(), ctx.clock())
+    local key = state.status .. ":" .. state.pending .. ":" .. #state.incomplete
+    if key ~= lastSyncState then
+        lastSyncState = key
+        UI.updateSyncButton(ctx)
+    end
+end
+
+function UI.updateSyncButton(ctx)
+    local button = view and view.sync
+    if not button then return end
+    local guild = ctx.guild()
+    local state = guild and events.syncStatus(guild, ctx.player(), ctx.clock())
+    local status = state and state.status or "idle"
+    local tint = (status == "incomplete" or status == "noreply" or status == "failed") and { .95, .55, .2 }
+        or (status == "waiting" or status == "sending") and { .45, .75, 1 } or nil
+    button.dot:SetShown(tint ~= nil)
+    if tint then button.dot:SetColorTexture(tint[1], tint[2], tint[3], 1) end
+    button.icon:SetVertexColor(1, 1, 1)
+    if GameTooltip:IsOwned(button) then UI.syncTooltip(button, ctx) end
+end
+
+function UI.syncTooltip(owner, ctx)
+    local guild, now = ctx.guild(), ctx.clock()
+    GameTooltip:SetOwner(owner, "ANCHOR_BOTTOMLEFT")
+    GameTooltip:SetText(L["Sync events"])
+    GameTooltip:AddLine(L["Fetches the dates currently available in your guild."], 1, 1, 1, true)
+    if guild then
+        local state = events.syncStatus(guild, ctx.player(), now)
+        GameTooltip:AddLine(" ")
+        GameTooltip:AddDoubleLine(L["Last successful event sync:"],
+            state.lastSuccess and UI.when(state.lastSuccess, now) or L["not yet"], .8, .8, .8, 1, 1, 1)
+        GameTooltip:AddDoubleLine(L["Events known locally:"], tostring(state.known), .8, .8, .8, 1, 1, 1)
+        local statusText = L[SYNC_STATUS[state.status] or SYNC_STATUS.idle]
+        if state.status == "sending" then statusText = statusText:format(state.pending) end
+        local c = (state.status == "ok" or state.status == "idle") and GREEN
+            or (state.status == "waiting" or state.status == "sending") and { .45, .75, 1 } or { .95, .6, .3 }
+        GameTooltip:AddLine(L["Status: %s"]:format(statusText), c[1], c[2], c[3], true)
+        if #state.incomplete > 0 then
+            GameTooltip:AddLine(L["%d incomplete events – the missing data is requested again as soon as the organizer or another member who holds it is online."]
+                :format(#state.incomplete), .95, .6, .3, true)
+            local store = events.store(guild)
+            for index, id in ipairs(state.incomplete) do
+                if index > 3 then break end
+                local ev = store.events[id]
+                if ev then
+                    local online = ctx.isOnline and ctx.isOnline(ev.owner)
+                    GameTooltip:AddLine(("· %s – %s (%s)"):format(ev.stub and L["unknown event"] or UI.titleOf(ev),
+                        ctx.displayName(ev.owner), online and L["Online"] or L["Offline"]), .8, .8, .8, true)
+                end
+            end
+        end
+        if #state.outdated > 0 then
+            GameTooltip:AddLine(L["%d events: a newer version was announced by guild members; it is taken over as soon as the organizer confirms it."]
+                :format(#state.outdated), .95, .6, .3, true)
+        end
+        if state.relayed > 0 then
+            GameTooltip:AddLine(L["%d events were forwarded by guild members; the organizer's own data replaces them."]
+                :format(state.relayed), .7, .7, .7, true)
+        end
+        if state.waitingRights > 0 then
+            GameTooltip:AddLine(L["%d events are hidden until the organizer's posting rights are known."]
+                :format(state.waitingRights), .7, .7, .7, true)
+        end
+        if state.pending > 0 and state.status ~= "sending" then
+            GameTooltip:AddLine(L["%d packets waiting to be sent"]:format(state.pending), .7, .7, .7, true)
+        end
+    end
+    if UI.syncNote then GameTooltip:AddLine(UI.syncNote, 1, .82, .24, true) end
+    GameTooltip:Show()
+end
+
+-- Section of the diagnostic export: compare the export of both players.
+local LOG_LABELS = { S = "sent", F = "send failed", R = "received", X = "rejected", Q = "queue/sync", U = "ui" }
+function UI.diagnosticLines(ctx, version)
+    local lines = { "", "== Event sync ==" }
+    local guild, me, now = ctx.guild(), ctx.player(), ctx.clock()
+    local stamp = function(t) return t and date("%Y-%m-%d %H:%M:%S", t) or "-" end
+    lines[#lines + 1] = ("ForeverGuild %s | locale %s | player %s | guild %s | now %s"):format(tostring(version),
+        tostring(GetLocale and GetLocale() or "?"), tostring(me), tostring(guild), stamp(now))
+    if guild then
+        local state = events.syncStatus(guild, me, now)
+        local stats = state.stats
+        lines[#lines + 1] = ("status %s | known %d | incomplete %d | newer version announced %d | relayed %d | waiting for rights %d | queued %d"):format(
+            state.status, state.known, #state.incomplete, #state.outdated, state.relayed, state.waitingRights, state.pending)
+        lines[#lines + 1] = ("last success %s | last request %s (%d answers) | last data received %s"):format(
+            stamp(state.lastSuccess), stamp(state.lastRequest), state.responses, stamp(state.lastReceive))
+        lines[#lines + 1] = ("session: sent %d, send failures %d, received %d, rejected %d, duplicates %d"):format(
+            stats.sent, stats.failed, stats.received, stats.rejected, stats.duplicate)
+        lines[#lines + 1] = "-- events"
+        local list = {}
+        for id, ev in pairs(events.store(guild).events) do list[#list + 1] = { id = id, ev = ev } end
+        table.sort(list, function(a, b) return (a.ev.starts or 0) > (b.ev.starts or 0) end)
+        for index, item in ipairs(list) do
+            if index > 40 then break end
+            local ev = item.ev
+            local signups, decisions = 0, 0
+            for _ in pairs(ev.signups or {}) do signups = signups + 1 end
+            for _ in pairs(ev.decisions or {}) do decisions = decisions + 1 end
+            local parts = {}
+            for kind, rev in pairs(ev.parts or {}) do parts[#parts + 1] = kind .. "@" .. rev end
+            table.sort(parts)
+            local missing = events.missing(ev, me)
+            lines[#lines + 1] = ("%s rev %s | %s %s %s | start %s | %s | parts %s%s | %s | rights %s | sign-ups %d, decisions %d%s%s"):format(
+                item.id, tostring(ev.rev), tostring(ev.cat), tostring(ev.mode), tostring(ev.status), stamp(ev.starts),
+                ev.stub and "(header missing)" or ("\"" .. tostring(ev.title) .. "\""),
+                #parts > 0 and table.concat(parts, ",") or (events.same(ev.owner, me) and "own" or "-"),
+                #missing > 0 and (" missing " .. table.concat(missing, ",")) or "",
+                ev.via and ("relayed via " .. ev.via) or (events.same(ev.owner, me) and "own" or "direct"),
+                ev.rightsOk == false and "missing" or "ok", signups, decisions,
+                (ev.newerRev and ev.newerRev > (ev.rev or 0)) and (" | newer rev " .. ev.newerRev .. " announced by " .. tostring(ev.newerVia)) or "",
+                ctx.hidden and ev.owner and not ev.stub and ctx.hidden(ev) and " | hidden by moderation" or "")
+        end
+    end
+    local log = events.persist.log
+    lines[#lines + 1] = ("-- log (latest %d of at most %d)"):format(#log, events.LOG_MAX)
+    for _, entry in ipairs(log) do
+        lines[#lines + 1] = ("%s %-11s %-2s %s%s%s%s%s"):format(stamp(entry.t), LOG_LABELS[entry.d] or tostring(entry.d),
+            tostring(entry.k or ""), entry.i and (entry.i .. " ") or "", entry.r and ("r" .. entry.r .. " ") or "",
+            entry.n and (entry.n .. "B ") or "", entry.p and ("from " .. entry.p .. " ") or "", entry.m or "")
+    end
+    return lines
+end
+
 -- Badge: new events since the last visit and open actions (pending sign-ups to confirm,
 -- loot agreements to confirm again). Each event counts once.
 function UI.badgeCount(ctx)
@@ -505,7 +690,8 @@ function UI.badgeCount(ctx)
     local store, keys = events.store(guild), {}
     for id, ev in pairs(store.events) do
         if not ev.stub and events.active(ev, now) and ctx.isMember(ev.owner) then
-            if ev.owner ~= me and not store.read[id] and UI.preferredCategory(ev.cat) and (ev.created or 0) > now - 3 * DAY then
+            if not events.same(ev.owner, me) and not store.read[id] and UI.preferredCategory(ev.cat)
+                and (ev.created or 0) > now - 3 * DAY and UI.ownerAllowed(ctx, ev) then
                 keys[id] = true
             end
             if events.mayManage(ev, me) and ev.approve then
@@ -545,7 +731,7 @@ end
 
 -- Actions -----------------------------------------------------------------------------------------------
 function UI.sendEvent(ctx, ev)
-    events.flush(ev, ctx.send)
+    events.flush(ev, ctx.send, ctx.clock())
     UI.refresh()
 end
 
@@ -841,7 +1027,7 @@ function UI.fillCard(card, ev, ctx, selected)
 end
 
 -- Main view -------------------------------------------------------------------------------------------------
-local view
+-- (view is declared at the top of the file; the sync functions use it as well)
 
 local function sectionOf(ev, now)
     local today = UI.dayStart(now)
@@ -899,6 +1085,26 @@ function UI.build(page, ctx)
     view.create:SetNormalFontObject(GameFontNormal)
     view.create:SetScript("OnClick", function() UI.openWizard(ctx, {}) end)
     UI.tooltip(view.create, L["Create group or event"], L["Spontaneous group search or planned date – for dungeons, raids, quests, farming and more."])
+    -- Small sync button left of "Create": fetches missing and newer events from reachable members.
+    local sync = CreateFrame("Button", nil, view)
+    sync:SetSize(28, 28)
+    sync:SetPoint("RIGHT", view.create, "LEFT", -6, 0)
+    sync.icon = sync:CreateTexture(nil, "ARTWORK")
+    sync.icon:SetAllPoints()
+    sync.icon:SetTexture(ART .. "EventSync")
+    sync:SetHighlightTexture(ART .. "EventSync", "ADD")
+    sync:GetHighlightTexture():SetAlpha(.35)
+    sync.dot = sync:CreateTexture(nil, "OVERLAY")
+    sync.dot:SetSize(7, 7)
+    sync.dot:SetPoint("BOTTOMRIGHT", -1, 1)
+    sync.dot:Hide()
+    sync:SetScript("OnClick", function(self)
+        UI.requestSync(ctx, true)
+        if GameTooltip:IsOwned(self) then UI.syncTooltip(self, ctx) end
+    end)
+    sync:SetScript("OnEnter", function(self) UI.syncTooltip(self, ctx) end)
+    sync:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    view.sync = sync
 
     -- Filter bar ----------------------------------------------------------------------------------------------
     local filterBar = ctx.contrastPanel(view)
@@ -1598,7 +1804,7 @@ function UI.fillActions(detail, ev, ctx)
         end
     elseif ev.kind == "event" and events.mayManage(ev, me) and (state == "open" or state == "full" or state == "ready" or state == "closed") then
         add(L["Edit"], function() UI.openWizard(ctx, { edit = ev }) end, ctx.ready())
-    elseif ev.kind == "legacy" and ev.owner ~= me and state == "open" then
+    elseif ev.kind == "legacy" and not events.same(ev.owner, me) and state == "open" then
         add((status and status ~= "out") and L["Leave"] or L["Sign up"], function() ctx.legacyReply(ev) end, ctx.ready())
     end
     for index, control in ipairs(detail.actions) do
@@ -1620,11 +1826,11 @@ function UI.cancelEvent(ctx, ev)
     local guild = ctx.guild()
     local function cancel(list)
         for _, other in ipairs(list) do
-            if events.setStatus(other, "cancelled", ctx.clock()) then events.flush(other, ctx.send) end
+            if events.setStatus(other, "cancelled", ctx.clock()) then events.flush(other, ctx.send, ctx.clock()) end
         end
         UI.refresh()
     end
-    if ev.series and ev.owner == ctx.player() then
+    if ev.series and events.same(ev.owner, ctx.player()) then
         UI.confirm(ctx, L["Cancel event?"], L["CANCEL_CONFIRM"]:format(UI.titleOf(ev)) .. "\n\n"
             .. L["This date belongs to a series. Cancel only this date or this and all following dates?"],
             function(choice)
@@ -2172,12 +2378,12 @@ function UI.eventEntries(ctx, ev)
         return list
     end
     if ev.kind == "legacy" then
-        if ev.owner == me and active then
+        if events.same(ev.owner, me) and active then
             add(L["Take over into the new format"], function() UI.openWizard(ctx, { migrate = ev }) end, ICONS.edit)
             divider()
             add(L["Cancel event"], function() UI.confirm(ctx, L["Cancel event?"], L["CANCEL_CONFIRM"]:format(UI.titleOf(ev)),
                 function() ctx.legacyClose(ev) end, L["Cancel event"]) end, ICONS.cancel, { destructive = true })
-        elseif ev.owner ~= me then
+        elseif not events.same(ev.owner, me) then
             local status = UI.myStatus(ctx, ev)
             if active then
                 add((status and status ~= "out") and L["Withdraw sign-up"] or L["Sign up"], function() ctx.legacyReply(ev) end, ICONS.signup)
@@ -2187,7 +2393,7 @@ function UI.eventEntries(ctx, ev)
         return list
     end
     local manage = events.mayManage(ev, me)
-    local owner = ev.owner == me
+    local owner = events.same(ev.owner, me)
     local open = state == "open" or state == "full" or state == "ready" or state == "closed"
     if manage then
         if open then

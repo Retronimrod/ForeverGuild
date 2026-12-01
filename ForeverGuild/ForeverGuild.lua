@@ -5,7 +5,7 @@ local bankScan, startBankScan, scanVisibleBank, requestBankSnapshot
 local lastBankRequest, lastBankReply = -60, -60
 local showOrderMenu, showOrderDialog, orderMenu, orderDialog, orderChannel
 local orderNotice, updateOrderNotice
-local addonVersion = "0.9.66"
+local addonVersion = "0.9.67"
 local settingsWindow, minimapIcon, guildShortcut
 local updateGuildShortcut
 local prefix, rolePrefix = "ForeverGuild1", "ForeverGuildRole"
@@ -300,7 +300,9 @@ local function updateGuild()
     refresh()
 end
 
-local function requestSync()
+local function requestSync(periodic)
+    -- Login and the manual guild sync also ask for missing and newer events (own 20 s guard).
+    if periodic ~= true and addon.eventsUI and guildKey then addon.eventsUI.requestSync(addon.eventContext(), false) end
     if not database or not registered or GetTime() - lastRequest < 20 then return end
     lastRequest = GetTime()
     lastGuildQuery = lastRequest
@@ -487,7 +489,7 @@ local function queueBackgroundScan(delay)
 end
 
 local function periodicSync()
-    if preference("periodicSync") and database and GetTime() - lastGuildQuery >= 240 then requestSync() end
+    if preference("periodicSync") and database and GetTime() - lastGuildQuery >= 240 then requestSync(true) end
     after(300 + math.random(0, 60), periodicSync)
 end
 
@@ -1733,6 +1735,14 @@ local function showDiagnostics()
     for _, entry in ipairs(ForeverGuildDiagnostics or {}) do
         lines[#lines + 1] = ("%s [%s] %s: %s"):format(date("%Y-%m-%d %H:%M:%S", entry.at),
             entry.level, entry.area, entry.detail)
+    end
+    if addon.eventsUI and addon.eventsUI.diagnosticLines then
+        local ok, eventLines = pcall(addon.eventsUI.diagnosticLines, addon.eventContext(), addonVersion)
+        if ok then
+            for _, line in ipairs(eventLines) do lines[#lines + 1] = (tostring(line):gsub("|", "/")) end
+        else
+            lines[#lines + 1] = "Event sync section failed: " .. tostring(eventLines)
+        end
     end
     local edit = exportFrame.edit
     edit:SetText(table.concat(lines, "\n"))
@@ -3231,6 +3241,21 @@ local function pollOrders()
     after(15 + math.random(0, 8), pollOrders)
 end
 
+-- Event sync: send queue, answers to sync requests and relays, about once per second
+-- while there is something to do (idle cost: one check).
+addon.eventPump = { running = false }
+function addon.eventPump.step()
+    if orderChannel and database and guildKey and guildKey == guildIdentity() then
+        addon.eventsUI.pump(addon.eventContext())
+    end
+    after(1, addon.eventPump.step)
+end
+function addon.eventPump.start()
+    if addon.eventPump.running then return end
+    addon.eventPump.running = true
+    after(2, addon.eventPump.step)
+end
+
 local function showOrderConfirmation(key, token)
     if activeTab == "orders" then queueRefresh() end
     local dialog = orderDialog
@@ -3250,6 +3275,14 @@ local function acceptOrder(origin, message, address)
             :format(member and member.displayName or origin))
     end
     return token
+end
+
+-- Member names in event packets in this client's spelling (roster key, own name for the
+-- own character); the same character may be reported with or without surname.
+function addon.eventMemberKey(name)
+    if type(name) ~= "string" or name == "" then return name end
+    if addon.events.same(name, player) then return player end
+    return roleMemberKey(name)
 end
 
 local function receiveOrderMessage(sender, message)
@@ -3308,7 +3341,9 @@ local function receiveOrderMessage(sender, message)
     if not destination and boardPacket:sub(1, 1) == "E" and boardPacket:sub(3, 3) ~= ":" then
         local ectx = addon.eventContext()
         local changed, notes = addon.events.receive(guildKey, key, boardPacket, { player = player, now = orderClock(),
-            canPost = function(who) return addon.boardCan("group", who) and true or false end })
+            canPost = function(who) return addon.boardCan("group", addon.eventMemberKey(who)) and true or false end,
+            canon = addon.eventMemberKey,
+            isMember = function(who) return roster[addon.eventMemberKey(who)] ~= nil or addon.eventMemberKey(who) == player end })
         if changed then addon.eventsUI.received(ectx, notes) end
         return
     end
@@ -4406,8 +4441,9 @@ function addon.eventContext()
     if addon.eventCtx then return addon.eventCtx end
     local market = addon.marketContext()
     local ctx = {}
-    local function member(name) return name and (roster[name] or roster[fullName(name)]) end
+    local function member(name) return name and (roster[name] or roster[fullName(name)] or roster[addon.eventMemberKey(name)]) end
     ctx.player = function() return player end
+    ctx.version = addonVersion
     ctx.guild = function() return guildKey end
     ctx.clock = orderClock
     ctx.ready = function() return database ~= nil and orderChannel ~= nil and orderChannel ~= false and guildKey == guildIdentity() end
@@ -4416,7 +4452,26 @@ function addon.eventContext()
     ctx.moderate = function(ev) addon.boardModerate("G", ev.owner, ev.token) end
     ctx.hidden = function(ev) return guildKey ~= nil and addon.boardRights.hidden(guildKey, "G", ev.owner, ev.token) ~= nil end
     ctx.member = member
-    ctx.isMember = function(name) return name == player or roster[name] ~= nil or not next(roster) end
+    ctx.isMember = function(name) return name == player or member(name) ~= nil or not next(roster) end
+    ctx.isOnline = function(name) local entry = member(name); return entry ~= nil and entry.online == true end
+    -- Posting right of an event's organizer, from this client's current rights data.
+    ctx.ownerMayPost = function(name)
+        if not next(roster) then return true end
+        return addon.boardCan("group", addon.eventMemberKey(name)) and true or false
+    end
+    ctx.refreshMain = function() if activeTab == "roster" or activeTab == "board" then queueRefresh() end end
+    -- Faction names in this client's language (the event only carries the faction ID).
+    ctx.factionName = function(id)
+        local rep = C_Reputation
+        if rep and rep.GetFactionDataByID then
+            local ok, data = pcall(rep.GetFactionDataByID, id)
+            if ok and type(data) == "table" and type(data.name) == "string" and data.name ~= "" then return data.name end
+        end
+        if GetFactionInfoByID then
+            local ok, name = pcall(GetFactionInfoByID, id)
+            if ok and type(name) == "string" and name ~= "" then return name end
+        end
+    end
     ctx.displayName = market.displayName
     ctx.whisper = market.whisper
     ctx.canInvite = function() return (C_PartyInfo and C_PartyInfo.InviteUnit or InviteUnit) ~= nil end
@@ -4629,6 +4684,8 @@ local function initializePlayer()
     ForeverGuildLog = ForeverGuildLog or {}
     ForeverGuildCharacter = ForeverGuildCharacter or {}
     ForeverGuildDiscoveredRecipes = ForeverGuildDiscoveredRecipes or {}
+    ForeverGuildEventSync = type(ForeverGuildEventSync) == "table" and ForeverGuildEventSync or {}
+    addon.events.attach(ForeverGuildEventSync)
     player = fullName(UnitFullName("player"))
     playerGivenName = utf8Lower(player:match("^[^%s%-]+"))
     registered = registerMessagePrefix(prefix)
@@ -4658,6 +4715,7 @@ local function initializePlayer()
         if addon.tourContext and not uiInCombat() then addon.tour.maybeWelcome(addon.tourContext(), addon.existingUser) end
     end)
     after(300 + math.random(0, 60), periodicSync)
+    addon.eventPump.start()
     if orderBook then after(5, pollOrders) end
 end
 

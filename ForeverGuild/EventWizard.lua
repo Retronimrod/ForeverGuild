@@ -1427,7 +1427,7 @@ local function build(ctx)
         w.autofill:SetShown(draft.model ~= "open")
         w.partners:SetShown(ctx.partnerActive())
         w.partners:SetChecked(draft.partners and true or false)
-        local coorgShown = not editing or w.opts.edit.owner == ctx.player()
+        local coorgShown = not editing or events.same(w.opts.edit.owner, ctx.player())
         w.coorgTitle:SetShown(coorgShown)
         for index, row in ipairs(w.coorgRows) do
             local name = draft.coorg[index]
@@ -1488,12 +1488,12 @@ local function build(ctx)
                         if copy.deadline then copy.deadline = copy.starts - (fields.starts - fields.deadline) end
                     end
                     local changes, why = events.edit(other, copy, now)
-                    if changes then events.flush(other, ctx.send)
+                    if changes then events.flush(other, ctx.send, now)
                     elseif other == ev then w.error:SetText(L[REASONS[why] or "Please check your input."]); return false end
                 end
                 return true
             end
-            if ev.series and ev.owner == ctx.player() then
+            if ev.series and events.same(ev.owner, ctx.player()) then
                 UI.confirm(ctx, L["Change series?"], L["Apply the changes only to this date or to this and all following dates?"], function(choice)
                     local list = choice == 2 and events.seriesMembers(guild, ev, true) or { ev }
                     if apply(list) then
@@ -1514,7 +1514,7 @@ local function build(ctx)
             for name, decision in pairs(w.opts.migrate.decisions or {}) do events.decide(ev, name, decision.d, decision.role, now) end
             ctx.legacyClose(w.opts.migrate, true)
         end
-        events.flush(ev, ctx.send)
+        events.flush(ev, ctx.send, now)
         w:Hide()
         UI.select(events.id(ev.owner, ev.token))
     end

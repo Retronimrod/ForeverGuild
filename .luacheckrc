@@ -28,6 +28,9 @@ read_globals = {
     -- Groups & events (0.9.66): quest log, link insertion, context menus, guild chat post.
     "C_QuestLog", "ChatEdit_InsertLink", "GetCursorPosition", "C_Reputation", "GetNumFactions", "GetFactionInfo",
     "ExpandFactionHeader",
+    -- Event sync 0.9.67: faction name by ID in the client's language (guarded, as in
+    -- ForeverDungeonJournal/CraftersJournal on WoW Forever).
+    "GetFactionInfoByID",
     -- Guild bank 0.9.66 display (guarded).
     "BreakUpLargeNumbers", "IsModifiedClick", "MenuUtil", "SendChatMessage", "hooksecurefunc", "tinsert",
 }
@@ -40,7 +43,7 @@ globals = {
     "ForeverGuildLog", "ForeverGuildOrderRelays", "ForeverGuildOrderSequence",
     "ForeverGuildOrders", "ForeverGuildOwnRoles", "ForeverGuildRoleRecords",
     "ForeverGuildRoles", "ForeverGuildSettings", "ForeverGuildSetupShown",
-    "ForeverGuildEvents", "SLASH_FOREVERGUILD1",
+    "ForeverGuildEvents", "ForeverGuildEventSync", "SLASH_FOREVERGUILD1",
 }
 
 -- Rezeptkataloge: generierte Datentabellen, lange Zeilen sind hier kein Stilproblem.

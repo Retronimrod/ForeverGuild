@@ -1,4 +1,4 @@
-ForeverGuild 0.9.65 · WoW Forever 1.60.1
+ForeverGuild 0.9.67 · WoW Forever 1.60.1
 
 Installation
 1. Den Ordner ForeverGuild aus der ZIP nach Interface/AddOns kopieren.
@@ -219,6 +219,11 @@ Einladungen in die WoW-Gruppe nur per Klick. Bisherige
 Dungeon-Termine bleiben sichtbar und können ins neue Format
 übernommen werden. Ältere ForeverGuild-Versionen sehen die
 neuen Events nicht.
+Die Schaltfläche mit den Pfeilen oben rechts („Events
+synchronisieren“) ruft fehlende und neuere Termine von
+erreichbaren Gildenmitgliedern ab; ihr Tooltip zeigt die letzte
+erfolgreiche Synchronisation, die Zahl bekannter Events und den
+Status. Das passiert auch beim Einloggen und beim Gildenabgleich.
 
 Gildenbank (ab 0.9.66)
 Kompakte Bestandsanzeige: Gegenstände in Kategorieblöcken
@@ -269,6 +274,18 @@ seltener nach (bis alle 10 Minuten), und „Spieler nicht online“-Meldungen
 dafür werden ausgeblendet. Lange stumme Partnerschaften gelten als inaktiv.
 Alle Gildenmitglieder sehen die Partnergilden. Bei einem anderen Realm
 weist das Fenster darauf hin, dass dies nur bei verbundenen Realms klappt.
+
+Neu in 0.9.67
+Events von Organisatoren mit Nachnamen (z. B. „Sonarok Nimrison“)
+kommen wieder bei allen Gildenmitgliedern an. Eventnachrichten
+laufen über eine begrenzte Warteschlange mit Wiederholungen;
+fehlgeschlagene Übertragungen gelten nicht mehr als gesendet.
+Fehlende Teile werden nachgefordert, lange Texte geteilt. Ist der
+Organisator offline, geben andere Mitglieder seine Events
+unverändert weiter; seine eigenen Daten haben immer Vorrang.
+Neue Schaltfläche „Events synchronisieren“ und ein eigener
+Abschnitt „Event sync“ im Diagnoseexport. Der Fraktionsname von
+Ruf-Events erscheint in der Sprache des jeweiligen Clients.
 
 Neu in 0.9.65
 Beim Aufheben gebundene Gegenstände tauchen in der Auftragssuche nicht mehr

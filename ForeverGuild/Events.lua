@@ -169,10 +169,30 @@ function events.active(ev, now)
     return true
 end
 
+-- Identity: WoW Forever reports a surname in the guild roster and in addon messages
+-- ("Sonarok Nimrison-Realm"), while the character itself only knows "Sonarok-Realm".
+-- Character names are unique per realm, so the given name and the realm identify a
+-- character; the surname is ignored. Never compare member names with == directly.
+local function identity(name)
+    if type(name) ~= "string" or name == "" then return nil end
+    local given, realm = name:match("^([^%s%-]+)[^%-]*%-(.+)$")
+    if not given then given, realm = name:match("^([^%s%-]+)"), "" end
+    if not given then return nil end
+    return given:lower() .. "-" .. (realm:gsub("[%s%-]", "")):lower()
+end
+events.identity = identity
+
+function events.same(a, b)
+    if a == nil or b == nil then return false end
+    if a == b then return true end
+    local key = identity(a)
+    return key ~= nil and key == identity(b)
+end
+
 function events.mayManage(ev, name)
     if not ev or not name then return false end
-    if ev.owner == name then return true end
-    for _, other in ipairs(ev.coorg or {}) do if other == name then return true end end
+    if events.same(ev.owner, name) then return true end
+    for _, other in ipairs(ev.coorg or {}) do if events.same(other, name) then return true end end
     return false
 end
 
@@ -195,7 +215,7 @@ function events.roster(ev, eligible)
     for name in pairs(ev.signups or {}) do names[name] = true end
     for name in pairs(ev.decisions or {}) do names[name] = true end
     for name in pairs(names) do
-        if name ~= ev.owner and (not eligible or eligible(name)) then
+        if not events.same(name, ev.owner) and (not eligible or eligible(name)) then
             local signup, decision = ev.signups and ev.signups[name], ev.decisions and ev.decisions[name]
             local status, role = "signed", signup and signup.role
             local valid = decisionValid(signup, decision)
@@ -279,6 +299,10 @@ end
 local function validTargets(targets)
     if targets == nil then return true end
     if type(targets) ~= "table" or #targets > 6 then return false end
+    -- The encoded goals must fit one packet (EG) next to the event ID.
+    local size = 0
+    for _, target in ipairs(targets) do size = size + 13 + #(target.text or "") end
+    if size > 150 then return false end
     for _, target in ipairs(targets) do
         if target.k == "t" then
             if type(target.text) ~= "string" or target.text == "" or #target.text > 48 then return false end
@@ -508,7 +532,7 @@ end
 
 -- fields: state ("in"/"tent"/"out"), role, alt (string of role letters), note, lootAck.
 function events.signUp(ev, player, fields, now)
-    if ev.owner == player or ev.status == "cancelled" or ev.status == "done" then return nil end
+    if events.same(ev.owner, player) or ev.status == "cancelled" or ev.status == "done" then return nil end
     local state = fields.state
     if not validState[state] then return nil end
     local old = ev.signups[player]
@@ -602,20 +626,32 @@ end
 
 -- Packets -------------------------------------------------------------------------------------------
 -- All packets start with "E" and use "~" as separator. Text fields are cleaned of "~", "|",
--- ";" and control characters. Every packet stays below the 255-byte addon message limit.
+-- ";" and control characters. Every packet stays below the 255-byte addon message limit;
+-- longer description texts are split (ED + ER). Structured values are always language
+-- independent: category keys, dungeon/quest/faction IDs, standing 1-8, role letters,
+-- status keys and Unix timestamps (server time). Only titles and free texts are user text.
+--
+--   EH header, ET title/place, ED description(/requirements), ER requirements (split),
+--   EG goals, EL loot, EO co-organizers                       -> organizer (or relayed copy)
+--   ES own sign-up (sender = member), EU relayed sign-up (member named in the packet)
+--   EC decision about a member (organizer, co-organizer or relayed copy)
+--   EQ sync request, EA answer to it, EV offer "I hold id at rev/sig",
+--   EW want "please send id, I hold rev/sig, parts missing"
+--
+-- Relays: any client forwards the packets it received from the organizer byte for byte.
+-- Relayed data is marked with the forwarding member ("via"). It may create events that
+-- are unknown here and update copies that are themselves relayed, but it never changes a
+-- copy received from an authorized sender; the organizer's (or a co-organizer's) own
+-- packets always replace relayed data. Own events are never changed by others.
+
+local PART_KINDS = { "ET", "ED", "ER", "EG", "EL", "EO" }
+local PART_BIT = { ED = 1, EG = 2, EL = 4, EO = 8, ER = 16 }
 
 local function flagString(ev)
     return (ev.approve and "a" or "") .. (ev.autofill and "f" or "") .. (ev.partners and "p" or "")
 end
 
-local function partsMask(ev)
-    local mask = 0
-    if (ev.desc or "") ~= "" or (ev.req or "") ~= "" then mask = mask + 1 end
-    if ev.targets and #ev.targets > 0 then mask = mask + 2 end
-    if ev.loot then mask = mask + 4 end
-    if ev.coorg and #ev.coorg > 0 then mask = mask + 8 end
-    return mask
-end
+local function hasBit(mask, bit) return mask and math.floor(mask / bit) % 2 == 1 end
 
 local function encodeTargets(targets)
     local parts = {}
@@ -642,20 +678,34 @@ end
 
 local function opt(value) return value and ("%.0f"):format(value) or "" end
 
+-- Description and requirements: one packet when it fits, otherwise ED + ER.
+local function textPackets(ev, id)
+    local desc, req = ev.desc or "", ev.req or ""
+    if desc == "" and req == "" then return {}, false end
+    local both = table.concat({ "ED", id, desc, req }, "~")
+    if #both <= 255 or req == "" then return { both }, false end
+    return { table.concat({ "ED", id, desc, "" }, "~"), table.concat({ "ER", id, req }, "~") }, true
+end
+
 function events.packets(ev)
     local id = ev.owner .. "~" .. ev.token .. "~" .. ev.rev
     local slots = ev.slots or { T = 0, H = 0, D = 0 }
     local series = ev.series and ("%s,%d,%d,%d"):format(ev.series.sid, ev.series.index, ev.series.total, ev.series.every) or ""
+    local texts, split = textPackets(ev, id)
+    local mask = 0
+    if #texts > 0 then mask = mask + 1 end
+    if split then mask = mask + 16 end
+    if ev.targets and #ev.targets > 0 then mask = mask + 2 end
+    if ev.loot then mask = mask + 4 end
+    if ev.coorg and #ev.coorg > 0 then mask = mask + 8 end
     local list = {
         table.concat({ "EH", id, ev.cat, ev.mode, ev.status, opt(ev.starts), opt(ev.duration), opt(ev.deadline),
             opt(ev.expires), opt(ev.minLevel), opt(ev.maxLevel), ev.model, slots.T, slots.H, slots.D, opt(ev.size),
-            ev.ownerRole or "", flagString(ev), opt(ev.dungeon), ev.goal or "", opt(ev.runs), series, partsMask(ev),
+            ev.ownerRole or "", flagString(ev), opt(ev.dungeon), ev.goal or "", opt(ev.runs), series, mask,
             ev.lootRev or 0 }, "~"),
         table.concat({ "ET", id, ev.title, ev.place or "" }, "~"),
     }
-    if (ev.desc or "") ~= "" or (ev.req or "") ~= "" then
-        list[#list + 1] = table.concat({ "ED", id, ev.desc or "", ev.req or "" }, "~")
-    end
+    for _, packet in ipairs(texts) do list[#list + 1] = packet end
     if ev.targets and #ev.targets > 0 then list[#list + 1] = table.concat({ "EG", id, encodeTargets(ev.targets) }, "~") end
     if ev.loot then
         list[#list + 1] = table.concat({ "EL", id, ev.loot.rule, opt(ev.loot.item), ev.loot.who or "", ev.loot.text or "" }, "~")
@@ -666,12 +716,43 @@ end
 
 function events.signupPacket(ev, signup)
     return table.concat({ "ES", ev.owner, ev.token, signup.rev, signup.state, signup.role or "", signup.alt or "",
-        ("%.0f"):format(signup.at), signup.lootAck or 0, signup.note or "" }, "~")
+        ("%.0f"):format(signup.at or 0), signup.lootAck or 0, signup.note or "" }, "~")
+end
+
+-- A member's sign-up forwarded by another client (the member is named in the packet).
+function events.relaySignupPacket(ev, member, signup)
+    return table.concat({ "EU", ev.owner, ev.token, member, signup.rev, signup.state, signup.role or "", signup.alt or "",
+        ("%.0f"):format(signup.at or 0), signup.lootAck or 0, signup.note or "" }, "~")
 end
 
 function events.decisionPacket(ev, member, decision)
     return table.concat({ "EC", ev.owner, ev.token, member, decision.drev, decision.mrev, decision.d,
         decision.role or "" }, "~")
+end
+
+-- Compact fingerprint of the participant data: sign-up and decision revisions.
+function events.signature(ev)
+    local sum = 0
+    for _, signup in pairs(ev.signups or {}) do sum = sum + (signup.rev or 0) end
+    for _, decision in pairs(ev.decisions or {}) do sum = sum + (decision.drev or 0) end
+    return sum % 2147483647
+end
+
+-- Parts of an event that are announced by its header but not (yet) received here.
+function events.missing(ev, player)
+    local list = {}
+    if not ev then return list end
+    if ev.stub then list[1] = "EH"; return list end
+    if player and events.same(ev.owner, player) then return list end
+    local parts, rev = ev.parts or {}, ev.rev or 0
+    if not parts.ET and (ev.title or "") == "" then list[#list + 1] = "ET" end
+    if ev.mask then
+        for kind, bit in pairs(PART_BIT) do
+            if hasBit(ev.mask, bit) and (parts[kind] or 0) < rev then list[#list + 1] = kind end
+        end
+    end
+    table.sort(list)
+    return list
 end
 
 local function split(packet)
@@ -682,57 +763,172 @@ end
 
 local function emptyNil(value) if value == "" then return nil end return value end
 
--- Receives one packet. ctx: { player, now, canPost(sender) }. Returns changed (bool) and a
--- list of notifications { code, ev, member } for the UI.
-function events.receive(guild, sender, packet, ctx)
-    if type(packet) ~= "string" or #packet > 255 or packet:sub(1, 1) ~= "E" then return false end
+-- Session state (not saved): send queue, scheduled answers, what was heard from others.
+local session = { outbox = {}, seq = 0, tokens = 4, tokenAt = 0, tasks = {}, heard = {}, offers = {}, wants = {},
+    sync = {}, stats = { sent = 0, failed = 0, received = 0, rejected = 0, duplicate = 0 } }
+events.session = session
+events.OUTBOX_MAX = 160          -- queued packets at most
+events.MAX_TRIES = 6             -- send attempts per packet before it is given up
+events.BUCKET = 4                -- burst of packets, refilled by one per second
+events.LOG_MAX = 250             -- diagnostic log entries kept
+events.SYNC_WAIT = 25            -- seconds to wait for answers after a sync request
+
+-- Diagnostic log (bounded). ForeverGuild attaches the per-character saved table.
+events.persist = { log = {}, guilds = {} }
+function events.attach(saved)
+    if type(saved) ~= "table" then return end
+    saved.log = type(saved.log) == "table" and saved.log or {}
+    saved.guilds = type(saved.guilds) == "table" and saved.guilds or {}
+    events.persist = saved
+end
+
+function events.log(entry)
+    local log = events.persist.log
+    log[#log + 1] = entry
+    while #log > events.LOG_MAX do table.remove(log, 1) end
+end
+
+local function syncInfo(guild)
+    local guilds = events.persist.guilds
+    guilds[guild] = guilds[guild] or {}
+    return guilds[guild]
+end
+
+local function noteResponse(now)
+    local sync = session.sync
+    if sync.delivered and now >= sync.delivered and not sync.final then
+        sync.responses = (sync.responses or 0) + 1
+    end
+    session.lastReceive = now
+end
+
+local function markHeard(id, now, rev, kind)
+    local heard = session.heard[id] or {}
+    session.heard[id] = heard
+    heard.at = now
+    if rev and rev > (heard.rev or 0) then heard.rev = rev end
+    if kind == "EU" or kind == "EC" then heard.roster = now end
+end
+
+local lastReject
+local function reject(reason) lastReject = reason; return false end
+local function duplicate() lastReject = "duplicate"; return false end
+
+-- Receives one packet. ctx: { player, now, canPost(owner), canon(name), isMember(name) }.
+-- Returns changed (bool) and a list of notifications { code, ev, member } for the UI.
+local receivePacket, scheduleOffers, scheduleRelay, want
+function receivePacket(guild, sender, packet, ctx)
+    if type(packet) ~= "string" or #packet > 255 or packet:sub(1, 1) ~= "E" then return reject("format") end
     local store = events.store(guild)
     local f = split(packet)
     local kind, now, player = f[1], ctx.now, ctx.player
+    local canon = ctx.canon or function(name) return name end
     local notes = {}
     if kind == "EQ" then
-        -- Somebody (re)joined: share own events and sign-ups soon.
+        -- Somebody (re)joined or asked for a sync: share own events and sign-ups soon and
+        -- offer what this client knows, so members can fetch events of offline organizers.
         for _, ev in pairs(store.events) do
-            if ev.owner == player then ev.nextShare = math.min(ev.nextShare or 0, now + math.random(2, 20)) end
+            if events.same(ev.owner, player) then ev.nextShare = math.min(ev.nextShare or 0, now + math.random(2, 20)) end
             local mine = ev.signups and ev.signups[player]
             if mine and mine.mine then mine.nextShare = math.min(mine.nextShare or 0, now + math.random(5, 30)) end
         end
+        scheduleOffers(guild, player, now, sender)
+        lastReject = "request"
         return false
     end
-    if kind == "ES" or kind == "EC" then
-        local owner, token = f[2], f[3]
-        if not owner or #owner > 60 or not tokenTime(token) then return false end
-        local id = events.id(owner, token)
-        if store.tombs[id] then return false end
+    if kind == "EA" then
+        noteResponse(now)
+        lastReject = "answer"
+        return false
+    end
+    local owner, token = f[2], f[3]
+    if not owner or owner == "" or #owner > 60 or not tokenTime(token) then return reject("event id") end
+    local id = events.id(owner, token)
+    local own = events.same(owner, player)
+    if kind == "EV" or kind == "EW" then
+        local rev, sig = num(f[4]), num(f[5]) or 0
+        if not rev then return reject("revision") end
+        noteResponse(now)
+        if store.tombs[id] then return reject("deleted here") end
         local ev = store.events[id]
+        local mineRev = ev and not ev.stub and ev.rev or -1
+        local mineSig = ev and not ev.stub and events.signature(ev) or -1
+        local complete = ev and not ev.stub and #events.missing(ev, player) == 0
+        if kind == "EV" then
+            local offer = session.offers[id] or {}
+            session.offers[id] = offer
+            if rev >= (offer.rev or -1) then offer.rev, offer.sig, offer.at = rev, math.max(sig, offer.sig or 0), now end
+            if ev and not ev.stub and not ev.via and rev > ev.rev and not events.same(sender, owner) then
+                -- A verified copy only changes through the organizer: keep the hint visible.
+                ev.newerRev, ev.newerVia = math.max(ev.newerRev or 0, rev), sender
+            end
+            if rev > mineRev or (rev == mineRev and sig > mineSig) then
+                want(guild, id, ev, owner, token, now, player)
+            elseif complete and (mineRev > rev or mineSig > sig) then
+                scheduleRelay(guild, id, now, player, mineRev > rev and "rev" or "roster")
+            end
+            lastReject = "offer"
+        else
+            local need = num(f[6]) or 0
+            if complete and (mineRev > rev or (mineRev == rev and (mineSig > sig or need > 0))) then
+                scheduleRelay(guild, id, now, player, (mineRev > rev or need > 0) and "rev" or "roster")
+            end
+            lastReject = "want"
+        end
+        return false
+    end
+    if store.tombs[id] then return reject("deleted here (tombstone)") end
+    local ev = store.events[id]
+    local fromOwner = events.same(sender, owner)
+    if kind == "ES" or kind == "EU" or kind == "EC" then
+        markHeard(id, now, nil, kind)
         if not ev then
-            -- Sign-ups can arrive before the event itself; keep them until the header comes.
-            ev = { owner = owner, token = token, rev = 0, signups = {}, decisions = {}, stub = true }
+            if own then return reject("own event unknown here") end
+            -- Sign-ups and decisions can arrive before the event itself; keep them until the header comes.
+            ev = { owner = owner, token = token, rev = 0, signups = {}, decisions = {}, stub = true, received = now }
             store.events[id] = ev
         end
-        if kind == "ES" then
-            local rev, state, role, alt, at, lootAck, note = num(f[4]), f[5], emptyNil(f[6]), f[7] or "", num(f[8]), num(f[9]), f[10] or ""
-            if sender == owner or not rev or not validState[state] or not at or at > now + 300 then return false end
-            if role and not role:match("^[THD]$") then return false end
-            if not alt:match("^[THD]*$") or #note > 60 or events.clean(note, 60) ~= note then return false end
-            local old = ev.signups[sender]
-            if old and old.rev >= rev then return false end
-            ev.signups[sender] = { state = state, role = role, alt = alt, note = note, rev = rev, at = at, lootAck = lootAck or 0 }
+        if kind == "ES" or kind == "EU" then
+            local relayed = kind == "EU"
+            local base = relayed and 4 or 3
+            local member = relayed and canon(f[4] or "") or sender
+            if relayed and (member == "" or #member > 60 or member:find("[~;|%c]")) then return reject("member name") end
+            local rev, state, role, alt = num(f[base + 1]), f[base + 2], emptyNil(f[base + 3]), f[base + 4] or ""
+            local at, lootAck, note = num(f[base + 5]), num(f[base + 6]), f[base + 7] or ""
+            if events.same(member, owner) then return reject("organizer cannot sign up") end
+            if not rev or not validState[state] or not at or at > now + 300 then return reject("sign-up fields") end
+            if role and not role:match("^[THD]$") then return reject("role") end
+            if not alt:match("^[THD]*$") or #note > 60 or events.clean(note, 60) ~= note then return reject("sign-up text") end
+            local old = ev.signups[member]
+            if relayed then
+                if old and old.mine then return reject("own sign-up is kept") end
+                if old and (not old.via or old.rev >= rev) then return duplicate() end
+            elseif old and old.rev >= rev and not old.via then
+                return duplicate()
+            end
+            ev.signups[member] = { state = state, role = role, alt = alt, note = note, rev = rev, at = at, lootAck = lootAck or 0,
+                via = relayed and sender or nil }
             if events.mayManage(ev, player) and not ev.stub then
                 local wasIn = old and old.state ~= "out"
-                if state ~= "out" and not wasIn then notes[#notes + 1] = { code = "signup", ev = ev, member = sender, rev = rev }
-                elseif state == "out" and wasIn then notes[#notes + 1] = { code = "withdrawn", ev = ev, member = sender, rev = rev } end
+                if state ~= "out" and not wasIn then notes[#notes + 1] = { code = "signup", ev = ev, member = member, rev = rev }
+                elseif state == "out" and wasIn then notes[#notes + 1] = { code = "withdrawn", ev = ev, member = member, rev = rev } end
             end
             return true, notes
         end
-        local member, drev, mrev, code, role = f[4], num(f[5]), num(f[6]), f[7], emptyNil(f[8])
-        if not member or #member > 60 or not drev or not mrev or not (validDecision[code] or code == "-") then return false end
-        if role and not role:match("^[THD]$") then return false end
-        if not ev.stub and not events.mayManage(ev, sender) then return false end
-        if ev.stub and sender ~= owner then return false end
+        local member, drev, mrev, code, role = canon(f[4] or ""), num(f[5]), num(f[6]), f[7], emptyNil(f[8])
+        if member == "" or #member > 60 or not drev or not mrev or not (validDecision[code] or code == "-") then
+            return reject("decision fields")
+        end
+        if role and not role:match("^[THD]$") then return reject("role") end
+        local authorized = (not ev.stub and events.mayManage(ev, sender)) or (ev.stub and fromOwner)
         local old = ev.decisions[member]
-        if old and old.drev >= drev then return false end
-        ev.decisions[member] = { d = code, role = role, mrev = mrev, drev = drev }
+        if authorized then
+            if old and old.drev >= drev and not old.via then return duplicate() end
+        else
+            if own then return reject("own event: decision from " .. tostring(sender)) end
+            if old and (not old.via or old.drev >= drev) then return duplicate() end
+        end
+        ev.decisions[member] = { d = code, role = role, mrev = mrev, drev = drev, via = not authorized and sender or nil }
         if member == player and not ev.stub then
             local signup = ev.signups[player]
             if decisionValid(signup, ev.decisions[member]) and not (signup and signup.state == "out") then
@@ -749,20 +945,29 @@ function events.receive(guild, sender, packet, ctx)
         return true, notes
     end
 
-    local owner, token, rev = f[2], f[3], num(f[4])
-    if not owner or #owner > 60 or not tokenTime(token) or not rev or rev < 1 then return false end
-    local id = events.id(owner, token)
-    if store.tombs[id] then return false end
-    local ev = store.events[id]
+    local rev = num(f[4])
+    if not rev or rev < 1 then return reject("revision") end
+    local authorized = fromOwner or (ev ~= nil and not ev.stub and events.mayManage(ev, sender))
     if kind == "EH" then
-        if not ev or ev.stub then
-            if sender ~= owner or not ctx.canPost(sender) then return false end
-        elseif not events.mayManage(ev, sender) then
-            return false
+        markHeard(id, now, rev, kind)
+        if own and ev and not ev.stub then
+            if rev <= ev.rev then return duplicate() end
+            return reject("own event: newer header from " .. tostring(sender))
         end
-        if ev and not ev.stub and rev <= ev.rev then return false end
+        if ev and not ev.stub then
+            if authorized then
+                if rev <= ev.rev and not (ev.via and fromOwner) then return duplicate() end
+            elseif not ev.via then
+                if rev > ev.rev then ev.newerRev, ev.newerVia = math.max(ev.newerRev or 0, rev), sender end
+                return reject("not authorized: " .. tostring(sender) .. " is neither organizer nor co-organizer")
+            elseif rev <= ev.rev then
+                return duplicate()
+            end
+        end
+        if not authorized and ctx.isMember and not ctx.isMember(owner) then return reject("organizer not in guild") end
         local cat, mode, status = f[5], f[6], f[7]
-        if not events.byCategory[cat] or (mode ~= "now" and mode ~= "plan") or not validStatus[status] then return false end
+        if not events.byCategory[cat] then return reject("unknown category " .. tostring(cat)) end
+        if (mode ~= "now" and mode ~= "plan") or not validStatus[status] then return reject("mode/status") end
         local fields = { cat = cat, mode = mode, starts = num(f[8]), duration = num(f[9]), deadline = num(f[10]),
             expires = num(f[11]), minLevel = num(f[12]), maxLevel = num(f[13]), model = f[14],
             size = num(f[18]), ownerRole = emptyNil(f[19]), dungeon = num(f[21]), goal = emptyNil(f[22]),
@@ -773,12 +978,15 @@ function events.receive(guild, sender, packet, ctx)
         if fields.model == "dungeon" or fields.model == "raid" or fields.model == "custom" then
             fields.slots = { T = num(f[15]), H = num(f[16]), D = num(f[17]) }
         end
-        if not fields.starts or fields.starts > now + events.MAX_AHEAD then return false end
+        if not fields.starts or fields.starts > now + events.MAX_AHEAD then return reject("start time out of range") end
         local created = tokenTime(token)
-        if created > now + 300 then return false end
-        local ok = events.validate(fields, now)
-        if not ok then return false end
-        if ev and not ev.stub and (ev.status == "cancelled" or ev.status == "done") and status ~= ev.status then return false end
+        if created > now + 300 then return reject("created in the future") end
+        local ok, why = events.validate(fields, now)
+        if not ok then return reject("invalid " .. tostring(why)) end
+        if ev and not ev.stub and (ev.status == "cancelled" or ev.status == "done") and status ~= ev.status
+            and not (ev.via and fromOwner) then
+            return reject("cancelled/completed event cannot be reopened")
+        end
         local series
         local sid, sindex, stotal, severy = (f[24] or ""):match("^(%d+%-%d+),(%d+),(%d+),(%d+)$")
         if sid then series = { sid = sid, index = tonumber(sindex), total = tonumber(stotal), every = tonumber(severy) } end
@@ -792,9 +1000,17 @@ function events.receive(guild, sender, packet, ctx)
         ev.status, ev.rev, ev.series, ev.lootRev, ev.mask = status, rev, series, lootRev, mask
         ev.created = ev.created or created
         ev.received = now
+        ev.via = not authorized and sender or nil
+        if authorized and ev.newerRev and rev >= ev.newerRev then ev.newerRev, ev.newerVia = nil, nil end
+        -- Rights are those of the organizer, checked here and again when the event is shown;
+        -- missing or not yet synchronized rights never discard the data.
+        ev.rightsOk = (not ctx.canPost) or ctx.canPost(owner) or false
         ev.parts = ev.parts or {}
+        local raw = { EH = { rev = rev, p = packet } }
+        for part, item in pairs(ev.raw or {}) do if part ~= "EH" and item.rev >= rev then raw[part] = item end end
+        ev.raw = raw
         -- Parts that the organizer removed with this revision.
-        if mask % 2 < 1 and (ev.parts.ED or 0) < rev then ev.desc, ev.req = nil, nil end
+        if mask % 2 < 1 and (ev.parts.ED or 0) < rev and (ev.parts.ER or 0) < rev then ev.desc, ev.req = nil, nil end
         if mask % 4 < 2 and (ev.parts.EG or 0) < rev then ev.targets = nil end
         if mask % 8 < 4 and (ev.parts.EL or 0) < rev then ev.loot = nil end
         if mask % 16 < 8 and (ev.parts.EO or 0) < rev then ev.coorg = nil end
@@ -802,7 +1018,7 @@ function events.receive(guild, sender, packet, ctx)
         local mine = ev.signups[player]
         local involved = mine and mine.state ~= "out"
         if fresh then
-            if owner ~= player then notes[#notes + 1] = { code = "new", ev = ev, rev = rev } end
+            if not own then notes[#notes + 1] = { code = "new", ev = ev, rev = rev } end
         elseif involved then
             if before.status ~= status then
                 if status == "cancelled" then notes[#notes + 1] = { code = "cancelled", ev = ev, rev = rev }
@@ -813,67 +1029,459 @@ function events.receive(guild, sender, packet, ctx)
         end
         return true, notes
     end
-    if not ev or ev.stub or not events.mayManage(ev, sender) then
-        -- A part before its header: remember it so the header can complete the event.
-        if not ev and sender == owner and ctx.canPost(sender) then
-            ev = { owner = owner, token = token, rev = 0, signups = {}, decisions = {}, stub = true }
-            store.events[id] = ev
-        elseif not (ev and ev.stub and sender == owner) then
-            return false
-        end
+
+    local known = false
+    for _, part in ipairs(PART_KINDS) do if part == kind then known = true end end
+    if not known then return reject("unknown packet " .. tostring(kind)) end
+    markHeard(id, now, nil, kind)
+    if not ev then
+        if own then return reject("own event unknown here") end
+        if not fromOwner and ctx.isMember and not ctx.isMember(owner) then return reject("organizer not in guild") end
+        -- A part before its header (direct or relayed): keep it so the header can complete the event.
+        ev = { owner = owner, token = token, rev = 0, signups = {}, decisions = {}, stub = true, received = now }
+        store.events[id] = ev
+    elseif own and not ev.stub then
+        return duplicate()
     end
     ev.parts = ev.parts or {}
-    if (ev.parts[kind] or 0) >= rev or (not ev.stub and rev < ev.rev) then return false end
+    ev.partsVia = ev.partsVia or {}
+    local partRev = ev.parts[kind] or 0
+    if not ev.stub and rev < ev.rev then return duplicate() end
+    if partRev >= rev and not (authorized and ev.partsVia[kind]) then return duplicate() end
+    if not ev.stub and not authorized and not ev.via and rev ~= ev.rev then
+        return reject("relayed part does not match the verified revision")
+    end
     if kind == "ET" then
         local title, place = events.clean(f[5], 52), events.clean(f[6], 60)
-        if title == "" or title ~= f[5] then return false end
+        if title == "" or title ~= f[5] then return reject("title") end
         ev.title, ev.place = title, emptyNil(place)
     elseif kind == "ED" then
-        ev.desc, ev.req = emptyNil(events.clean(f[5], 150)), emptyNil(events.clean(f[6], 100))
+        ev.desc = emptyNil(events.clean(f[5], 150))
+        -- With split texts the requirements come in their own packet (ER).
+        local separate = (ev.parts.ER or 0) >= rev or (ev.rev == rev and hasBit(ev.mask, 16))
+        if not separate then ev.req = emptyNil(events.clean(f[6], 100)) end
+    elseif kind == "ER" then
+        ev.req = emptyNil(events.clean(f[5], 100))
     elseif kind == "EG" then
         local targets = decodeTargets(f[5])
-        if not validTargets(targets) then return false end
+        if not validTargets(targets) then return reject("goals") end
         ev.targets = targets
     elseif kind == "EL" then
-        if not validLoot[f[5]] then return false end
+        if not validLoot[f[5]] then return reject("loot") end
         ev.loot = { rule = f[5], item = num(f[6]), who = emptyNil(events.clean(f[7], 48)), text = emptyNil(events.clean(f[8], 80)) }
     elseif kind == "EO" then
         local list = {}
-        for name in (f[5] or ""):gmatch("[^;]+") do if #list < 3 and #name <= 60 then list[#list + 1] = name end end
+        for name in (f[5] or ""):gmatch("[^;]+") do if #list < 3 and #name <= 60 then list[#list + 1] = canon(name) end end
         ev.coorg = list
-    else
-        return false
     end
     ev.parts[kind] = rev
+    ev.partsVia[kind] = not authorized and sender or nil
+    ev.raw = ev.raw or {}
+    ev.raw[kind] = { rev = rev, p = packet }
     return true, notes
 end
 
--- Periodic work: re-share own events, own sign-ups and decisions, grow series, prune.
--- send(packet) broadcasts one packet. Returns the number of packets sent.
+-- Public receive: logs accepted and rejected packets for the diagnostics (duplicates are only counted).
+function events.receive(guild, sender, packet, ctx)
+    lastReject = nil
+    local ok, changed, notes = pcall(receivePacket, guild, sender, packet, ctx)
+    if not ok then
+        lastReject = "error: " .. tostring(changed)
+        changed, notes = false, nil
+    end
+    local kind = type(packet) == "string" and packet:sub(1, 2) or "?"
+    local f = type(packet) == "string" and split(packet) or {}
+    local id = f[2] and f[3] and events.id(f[2], f[3]) or nil
+    local stats = session.stats
+    events.lastReject = lastReject
+    if changed then
+        stats.received = stats.received + 1
+        noteResponse(ctx.now)
+        local ev = id and events.store(guild).events[id]
+        local entry = { t = ctx.now, d = "R", k = kind, i = id, r = tonumber(f[4]) or nil, n = #packet, p = sender }
+        if ev and kind == "EH" then
+            entry.m = ("%s · organizer rights %s"):format(ev.via and ("relayed via " .. ev.via) or "direct",
+                ev.rightsOk and "ok" or "missing (kept, hidden)")
+        elseif ev and ev.via and kind ~= "ES" then
+            entry.m = "relayed"
+        end
+        if ev and (kind == "EH" or kind:match("^E[TDRGLO]$")) then
+            local missing = events.missing(ev, ctx.player)
+            if #missing > 0 then entry.m = (entry.m and entry.m .. " · " or "") .. "missing " .. table.concat(missing, ",") end
+        end
+        events.log(entry)
+    elseif lastReject == "duplicate" then
+        stats.duplicate = stats.duplicate + 1
+    elseif lastReject and lastReject ~= "request" and lastReject ~= "answer" and lastReject ~= "offer" and lastReject ~= "want" then
+        stats.rejected = stats.rejected + 1
+        events.log({ t = ctx.now, d = "X", k = kind, i = id, n = type(packet) == "string" and #packet or 0, p = sender, m = lastReject })
+    elseif lastReject then
+        events.log({ t = ctx.now, d = "R", k = kind, i = id, n = #packet, p = sender, m = lastReject })
+    end
+    return changed or false, notes
+end
+
+-- Send queue --------------------------------------------------------------------------------------------------
+-- Bounded queue with priorities (0 = sync request, 1 = user action, 2 = regular share,
+-- 3 = relay/answer),
+-- a token bucket against the server's addon message throttle and retries with backoff.
+-- A packet only counts as delivered when the client accepted it (SendAddonMessage result).
+
+local function findItem(key)
+    for index, item in ipairs(session.outbox) do if item.key == key then return index, item end end
+end
+
+local function removeItem(item)
+    for index, other in ipairs(session.outbox) do
+        if other == item then table.remove(session.outbox, index) return end
+    end
+end
+
+function events.enqueue(packet, meta, now)
+    meta = meta or {}
+    local kind = type(packet) == "string" and packet:sub(1, 2) or "?"
+    if type(packet) ~= "string" or #packet > 255 then
+        events.log({ t = now, d = "X", k = kind, n = type(packet) == "string" and #packet or 0, m = "not queued: longer than 255 bytes" })
+        return false
+    end
+    local key = meta.key or packet
+    local _, existing = findItem(key)
+    if existing then
+        existing.packet, existing.tries, existing.next = packet, 0, 0
+        existing.prio = math.min(existing.prio, meta.prio or 2)
+        existing.meta = meta
+        return true
+    end
+    if #session.outbox >= events.OUTBOX_MAX then
+        -- Make room by dropping the lowest priority, oldest entry; never drop for a lower priority.
+        local victim
+        for _, item in ipairs(session.outbox) do
+            if not victim or item.prio > victim.prio or (item.prio == victim.prio and item.seq < victim.seq) then victim = item end
+        end
+        if not victim or victim.prio < (meta.prio or 2) then
+            events.log({ t = now, d = "X", k = kind, n = #packet, m = "queue full" })
+            return false
+        end
+        removeItem(victim)
+        events.log({ t = now, d = "X", k = victim.packet:sub(1, 2), n = #victim.packet, m = "dropped from full queue" })
+    end
+    session.seq = session.seq + 1
+    session.outbox[#session.outbox + 1] = { packet = packet, key = key, group = meta.group, prio = meta.prio or 2,
+        tries = 0, next = 0, seq = session.seq, meta = meta }
+    return true
+end
+
+function events.dropGroup(group)
+    for index = #session.outbox, 1, -1 do
+        if session.outbox[index].group == group then table.remove(session.outbox, index) end
+    end
+end
+
+function events.queued(group)
+    local count = 0
+    for _, item in ipairs(session.outbox) do if not group or item.group == group then count = count + 1 end end
+    return count
+end
+
+local function delivered(item, now)
+    local meta = item.meta
+    if meta.onSent then meta.onSent(now) end
+    local ev = meta.ev
+    if ev and meta.member and meta.drev then
+        local decision = ev.decisions and ev.decisions[meta.member]
+        if decision and decision.drev == meta.drev then decision.pending = nil end
+    end
+    if ev and meta.share and item.group and events.queued(item.group) == 0 and ev.rev == meta.rev then
+        ev.dirty = nil
+        ev.sharedAt = now
+    end
+end
+
+local function failed(item, now)
+    local meta = item.meta
+    if meta.onFail then meta.onFail(now) end
+    if meta.ev and meta.share then
+        -- The share is repeated later as a whole; nothing counts as delivered.
+        meta.ev.dirty = true
+        meta.ev.nextShare = now + 30
+        if item.group then events.dropGroup(item.group) end
+    end
+end
+
+function events.drain(now, send, limit, group)
+    session.tokens = math.min(events.BUCKET, session.tokens + math.max(0, now - (session.tokenAt or 0)))
+    session.tokenAt = now
+    local due = {}
+    for _, item in ipairs(session.outbox) do
+        if item.next <= now and (not group or item.group == group) then due[#due + 1] = item end
+    end
+    table.sort(due, function(a, b) if a.prio ~= b.prio then return a.prio < b.prio end return a.seq < b.seq end)
+    local sent = 0
+    for _, item in ipairs(due) do
+        if sent >= (limit or 3) or session.tokens < 1 then break end
+        session.tokens = session.tokens - 1
+        item.tries = item.tries + 1
+        local ok = send(item.packet) and true or false
+        local f = split(item.packet)
+        local id = f[2] and f[3] and tokenTime(f[3]) and events.id(f[2], f[3]) or nil
+        if ok then
+            removeItem(item)
+            sent = sent + 1
+            session.stats.sent = session.stats.sent + 1
+            events.log({ t = now, d = "S", k = item.packet:sub(1, 2), i = id, r = tonumber(f[4]), n = #item.packet,
+                m = item.tries > 1 and ("ok after %d attempts"):format(item.tries) or nil })
+            delivered(item, now)
+        else
+            session.stats.failed = session.stats.failed + 1
+            if item.tries >= events.MAX_TRIES then
+                removeItem(item)
+                events.log({ t = now, d = "F", k = item.packet:sub(1, 2), i = id, n = #item.packet,
+                    m = ("given up after %d attempts"):format(item.tries) })
+                failed(item, now)
+            else
+                item.next = now + math.min(60, 2 ^ item.tries)
+                events.log({ t = now, d = "F", k = item.packet:sub(1, 2), i = id, n = #item.packet,
+                    m = ("attempt %d failed, retry in %ds"):format(item.tries, item.next - now) })
+            end
+        end
+    end
+    return sent
+end
+
+-- Regular share of an own event: header, parts and decisions (pending ones only for a flush).
+local function enqueueShare(id, ev, now, prio, onlyPending)
+    local group = "share:" .. id
+    events.dropGroup(group)
+    local packets = events.packets(ev)
+    local decisions = {}
+    for member, decision in pairs(ev.decisions or {}) do
+        if decision.pending or not onlyPending then
+            packets[#packets + 1] = events.decisionPacket(ev, member, decision)
+            decisions[#packets] = { member = member, drev = decision.drev }
+        end
+    end
+    local queued = 0
+    for index, packet in ipairs(packets) do
+        local meta = { key = group .. ":" .. index, group = group, prio = prio, ev = ev, rev = ev.rev, share = true }
+        if decisions[index] then meta.member, meta.drev = decisions[index].member, decisions[index].drev end
+        if events.enqueue(packet, meta, now) then queued = queued + 1 end
+    end
+    ev.nextShare = now + events.SHARE_EVERY + math.random(0, 60)
+    return queued
+end
+
+-- Complete data of an event for a member who misses it: the organizer's packets byte for
+-- byte where they were received, decisions and all sign-ups (forwarded as EU).
+function events.fullShare(ev, player)
+    local list
+    local rawHeader = ev.raw and ev.raw.EH
+    if events.mayManage(ev, player) or not rawHeader or rawHeader.rev ~= ev.rev then
+        list = events.packets(ev)
+    else
+        list = { rawHeader.p }
+        for _, kind in ipairs(PART_KINDS) do
+            local raw = ev.raw[kind]
+            if raw and raw.rev == ev.rev then list[#list + 1] = raw.p end
+        end
+    end
+    for member, decision in pairs(ev.decisions or {}) do list[#list + 1] = events.decisionPacket(ev, member, decision) end
+    for member, signup in pairs(ev.signups or {}) do
+        if signup.mine then list[#list + 1] = events.signupPacket(ev, signup)
+        elseif not events.same(member, player) then list[#list + 1] = events.relaySignupPacket(ev, member, signup) end
+    end
+    return list
+end
+
+-- Sends a change at once (for example right after a click). Packets that the client does
+-- not accept stay queued and are retried; the event only counts as shared when every
+-- packet was delivered.
+function events.flush(ev, send, now)
+    now = now or (time and time()) or 0
+    local id = events.id(ev.owner, ev.token)
+    ev.dirty = true
+    enqueueShare(id, ev, now, 1, true)
+    events.drain(now, send, events.BUCKET, "share:" .. id)
+end
+
+-- Sync requests, offers and relays ------------------------------------------------------------------------------
+
+local function schedule(key, task)
+    local existing = session.tasks[key]
+    if existing and existing.at <= task.at then return end
+    session.tasks[key] = task
+end
+
+function scheduleOffers(guild, player, now, requester)
+    local store = events.store(guild)
+    for id, ev in pairs(store.events) do
+        if not ev.stub and now < events.ends(ev) + DAY and #events.missing(ev, player) == 0 then
+            local delay = events.mayManage(ev, player) and math.random(1, 3) or math.random(3, 9)
+            schedule("offer:" .. id, { kind = "offer", guild = guild, id = id, at = now + delay, since = now })
+        end
+    end
+    schedule("answer", { kind = "answer", guild = guild, at = now + math.random(1, 6), since = now, to = requester })
+end
+
+function scheduleRelay(guild, id, now, player, reason)
+    local ev = events.store(guild).events[id]
+    if not ev then return end
+    local delay = events.mayManage(ev, player) and math.random(0, 2) or math.random(2, 8)
+    schedule("relay:" .. id, { kind = "relay", guild = guild, id = id, at = now + delay, since = now, reason = reason })
+end
+
+function want(_, id, ev, owner, token, now, player)
+    local entry = session.wants[id] or { n = 0, at = -math.huge }
+    session.wants[id] = entry
+    if now - entry.at < 20 + 30 * entry.n or entry.n >= 6 then return false end
+    entry.n, entry.at = entry.n + 1, now
+    local rev = ev and not ev.stub and ev.rev or 0
+    local sig = ev and not ev.stub and events.signature(ev) or 0
+    local need = ev and #events.missing(ev, player) > 0 and 1 or 0
+    return events.enqueue(table.concat({ "EW", owner, token, rev, sig, need }, "~"),
+        { key = "EW:" .. id, prio = 2 }, now)
+end
+events.want = function(guild, id, now, player)
+    local ev = events.store(guild).events[id]
+    if not ev then return false end
+    return want(guild, id, ev, ev.owner, ev.token, now, player)
+end
+
+local function runTask(task, player, now)
+    local store = events.store(task.guild)
+    if task.kind == "answer" then
+        local count = 0
+        for _, ev in pairs(store.events) do if not ev.stub and now < events.ends(ev) + DAY then count = count + 1 end end
+        events.enqueue("EA~" .. count, { key = "EA", prio = 3 }, now)
+        return
+    end
+    local ev = store.events[task.id]
+    if not ev or ev.stub or store.tombs[task.id] then return end
+    if task.kind == "offer" then
+        local offer = session.offers[task.id]
+        local sig = events.signature(ev)
+        if offer and offer.at >= task.since and offer.rev >= ev.rev and (offer.sig or 0) >= sig then return end
+        events.enqueue(table.concat({ "EV", ev.owner, ev.token, ev.rev, sig, ev.status or "" }, "~"),
+            { key = "EV:" .. task.id, prio = 3 }, now)
+    elseif task.kind == "relay" then
+        local heard = session.heard[task.id]
+        if heard and heard.at > task.since then
+            if task.reason == "rev" and (heard.rev or 0) >= ev.rev then return end
+            if task.reason == "roster" and heard.roster and heard.roster > task.since then return end
+        end
+        local group = "relay:" .. task.id
+        events.dropGroup(group)
+        for index, packet in ipairs(events.fullShare(ev, player)) do
+            events.enqueue(packet, { key = group .. ":" .. index, group = group, prio = 3 }, now)
+        end
+        events.log({ t = now, d = "Q", k = "EH", i = task.id, r = ev.rev, m = "relay queued (" .. task.reason .. ")" })
+    end
+end
+
+-- Asks reachable guild members for missing and newer events (login, guild sync, button).
+function events.requestSync(guild, player, now, manual)
+    local sync = session.sync
+    if sync.requestAt and now - sync.requestAt < 20 then return false, "recent" end
+    session.sync = { requestAt = now, manual = manual, responses = 0, guild = guild }
+    sync = session.sync
+    local store = events.store(guild)
+    for _, ev in pairs(store.events) do
+        if events.same(ev.owner, player) and not ev.stub then ev.nextShare = math.min(ev.nextShare or 0, now + 2) end
+        local mine = ev.signups and ev.signups[player]
+        if mine and mine.mine then mine.nextShare = math.min(mine.nextShare or 0, now + 5) end
+    end
+    local ok = events.enqueue("EQ", { key = "EQ", prio = 0,
+        onSent = function(at) sync.delivered = at end,
+        onFail = function(at) sync.failed, sync.final, sync.finalAt = true, true, at end }, now)
+    events.log({ t = now, d = "Q", k = "EQ", m = manual and "manual sync request" or "sync request" })
+    return ok
+end
+
+-- Called about once per second: scheduled offers/relays, the send queue and the sync state.
+function events.pump(guild, player, now, send)
+    for key, task in pairs(session.tasks) do
+        if task.at <= now then
+            session.tasks[key] = nil
+            if task.guild == guild then runTask(task, player, now) end
+        end
+    end
+    local sent = 0
+    if #session.outbox > 0 then sent = events.drain(now, send, 2) end
+    local sync = session.sync
+    if sync.delivered and not sync.final and now - sync.delivered >= events.SYNC_WAIT then
+        sync.final, sync.finalAt = true, now
+        if (sync.responses or 0) > 0 and sync.guild then syncInfo(sync.guild).lastSuccess = sync.delivered end
+        events.log({ t = now, d = "Q", k = "EQ", m = ("sync finished: %d answers"):format(sync.responses or 0) })
+    end
+    return sent
+end
+
+function events.busy()
+    return #session.outbox > 0 or next(session.tasks) ~= nil or (session.sync.requestAt ~= nil and not session.sync.final)
+end
+
+-- Summary for the sync button and the diagnostics.
+function events.syncStatus(guild, player, now)
+    local store = events.store(guild)
+    local known, incomplete, relayed, waitingRights, outdated = 0, {}, 0, 0, {}
+    for id, ev in pairs(store.events) do
+        if not ev.stub then
+            known = known + 1
+            if ev.newerRev and ev.newerRev > (ev.rev or 0) and now < events.ends(ev) + DAY then outdated[#outdated + 1] = id end
+            if ev.via then relayed = relayed + 1 end
+            if ev.rightsOk == false then waitingRights = waitingRights + 1 end
+        end
+        if (ev.stub or now < events.ends(ev) + DAY) and #events.missing(ev, player) > 0 then incomplete[#incomplete + 1] = id end
+    end
+    local sync = session.sync
+    local status
+    if sync.requestAt and not sync.final and not sync.delivered and #session.outbox > 0 then status = "sending"
+    elseif sync.requestAt and not sync.final then status = "waiting"
+    elseif sync.failed then status = "failed"
+    elseif #incomplete > 0 or #outdated > 0 then status = "incomplete"
+    elseif sync.final and (sync.responses or 0) == 0 then status = "noreply"
+    elseif #session.outbox > 0 then status = "sending"
+    elseif sync.final then status = "ok"
+    else status = "idle" end
+    return { status = status, known = known, incomplete = incomplete, outdated = outdated, relayed = relayed, waitingRights = waitingRights,
+        pending = #session.outbox, lastSuccess = syncInfo(guild).lastSuccess, lastRequest = sync.requestAt,
+        responses = sync.responses or 0, lastReceive = session.lastReceive, stats = session.stats }
+end
+
+-- Periodic work (every 15-25 s): re-share own events, own sign-ups and pending decisions,
+-- ask for missing parts, grow series, prune. All packets go through the send queue.
 function events.tick(guild, player, now, send, keepDays)
     local store = events.store(guild)
-    local budget = events.PACKETS_PER_TICK
     events.extendSeries(guild, player, now)
-    local due = {}
     for id, ev in pairs(store.events) do
+        ev.shareQueue = nil -- former in-event queue (v0.9.66), replaced by the send queue
         local finished = ev.stub and (tokenTime(ev.token) or 0) < now - 7 * DAY
             or (not ev.stub and events.ends(ev) + (keepDays or 30) * DAY < now)
         if finished then
             store.events[id] = nil
             store.tombs[id] = now
-        elseif not ev.stub then
-            local shareable = now < events.ends(ev) + DAY
-            if ev.owner == player and shareable and ((ev.nextShare or 0) <= now or ev.dirty) then
-                due[#due + 1] = { ev = ev, at = ev.dirty and 0 or ev.nextShare or 0 }
+            events.dropGroup("share:" .. id)
+        else
+            local shareable = ev.stub or now < events.ends(ev) + DAY
+            local own = not ev.stub and events.same(ev.owner, player)
+            if own then
+                if shareable and (ev.dirty or (ev.nextShare or 0) <= now) and events.queued("share:" .. id) == 0 then
+                    enqueueShare(id, ev, now, ev.dirty and 1 or 2, false)
+                end
+            elseif shareable and #events.missing(ev, player) > 0 and now - (ev.received or 0) >= 15 then
+                want(guild, id, ev, ev.owner, ev.token, now, player)
             end
-            local mine = ev.signups[player]
+            local mine = not ev.stub and ev.signups[player]
             if mine and mine.mine and shareable and (mine.nextShare or 0) <= now then
-                due[#due + 1] = { ev = ev, signup = mine, at = mine.nextShare or 0 }
+                events.enqueue(events.signupPacket(ev, mine), { key = "ES:" .. id, prio = 2 }, now)
+                mine.nextShare = now + events.SIGNUP_SHARE_EVERY + math.random(0, 60)
             end
             -- Decisions of co-organizers are shared by their own client.
-            if ev.owner ~= player and events.mayManage(ev, player) and shareable then
+            if not ev.stub and not own and events.mayManage(ev, player) and shareable then
                 for member, decision in pairs(ev.decisions) do
-                    if decision.pending then due[#due + 1] = { ev = ev, member = member, decision = decision, at = 0 } end
+                    if decision.pending then
+                        events.enqueue(events.decisionPacket(ev, member, decision), { key = "EC:" .. id .. ":" .. member,
+                            prio = 1, ev = ev, member = member, drev = decision.drev }, now)
+                    end
                 end
             end
         end
@@ -883,47 +1491,7 @@ function events.tick(guild, player, now, send, keepDays)
     for sid, series in pairs(store.series) do
         if series.first + series.total * series.every * DAY < now - 30 * DAY then store.series[sid] = nil end
     end
-    table.sort(due, function(a, b) return a.at < b.at end)
-    local sent = 0
-    for _, entry in ipairs(due) do
-        if sent >= budget then break end
-        local ev = entry.ev
-        if entry.signup then
-            if send(events.signupPacket(ev, entry.signup)) then sent = sent + 1 end
-            entry.signup.nextShare = now + events.SIGNUP_SHARE_EVERY + math.random(0, 60)
-        elseif entry.decision then
-            if send(events.decisionPacket(ev, entry.member, entry.decision)) then sent = sent + 1 end
-            entry.decision.pending = nil
-        else
-            local packets = events.packets(ev)
-            for member, decision in pairs(ev.decisions) do
-                if decision.pending or not ev.dirty then packets[#packets + 1] = events.decisionPacket(ev, member, decision) end
-            end
-            -- A full share may exceed the budget; the rest follows with the next tick.
-            ev.shareQueue = ev.shareQueue or packets
-            while sent < budget and #ev.shareQueue > 0 do
-                local packet = table.remove(ev.shareQueue, 1)
-                if send(packet) then sent = sent + 1 end
-            end
-            if #ev.shareQueue == 0 then
-                ev.shareQueue = nil
-                ev.dirty = nil
-                for _, decision in pairs(ev.decisions) do decision.pending = nil end
-                ev.nextShare = now + events.SHARE_EVERY + math.random(0, 60)
-            end
-        end
-    end
-    return sent
-end
-
--- Sends a change at once (for example right after a click); the tick repeats it later.
-function events.flush(ev, send)
-    local packets = events.packets(ev)
-    for member, decision in pairs(ev.decisions) do
-        if decision.pending then packets[#packets + 1] = events.decisionPacket(ev, member, decision); decision.pending = nil end
-    end
-    for _, packet in ipairs(packets) do send(packet) end
-    ev.dirty, ev.shareQueue = nil, nil
+    return events.drain(now, send, events.PACKETS_PER_TICK)
 end
 
 -- Removes an event from this character's data for good (tombstone against re-sync).
@@ -949,8 +1517,8 @@ function events.delete(guild, ev, player, now, send)
     local active = events.active(ev, now)
     if active and events.hasParticipants(ev) then return false, "participants" end
     if active then
-        if ev.owner ~= player or not events.setStatus(ev, "cancelled", now) then return false, "status" end
-        events.flush(ev, send)
+        if not events.same(ev.owner, player) or not events.setStatus(ev, "cancelled", now) then return false, "status" end
+        events.flush(ev, send, now)
     end
     events.removeLocal(guild, events.id(ev.owner, ev.token), now)
     return true
@@ -974,7 +1542,7 @@ function events.dueReminders(guild, player, now, offsets)
     local list = {}
     for id, ev in pairs(events.all(guild)) do
         if not ev.stub and ev.mode == "plan" and (ev.status == "open" or ev.status == "closed" or ev.status == "started") then
-            local mine = ev.owner == player
+            local mine = events.same(ev.owner, player)
             if not mine then
                 local signup = ev.signups[player]
                 local decision = ev.decisions[player]
@@ -1061,11 +1629,11 @@ function events.matches(ev, f, ctx)
     if f.role and f.role ~= "any" and ev.slots and events.free(ev, counts, f.role) == 0 then return false end
     if f.mine then
         local signup = ev.signups and ev.signups[ctx.player]
-        local signed = (signup and signup.state ~= "out") or ev.owner == ctx.player
+        local signed = (signup and signup.state ~= "out") or events.same(ev.owner, ctx.player)
         if f.mine == "in" and not signed then return false end
         if f.mine == "notin" and signed then return false end
     end
-    if f.organizer and f.organizer ~= "all" and ev.owner ~= f.organizer then return false end
+    if f.organizer and f.organizer ~= "all" and not events.same(ev.owner, f.organizer) then return false end
     if f.guild == "own" and ev.partnerGuild then return false end
     if f.guild == "partner" and not ev.partnerGuild then return false end
     return true

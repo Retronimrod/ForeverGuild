@@ -477,6 +477,63 @@ local S = addon.settingsUI
 UI.registerSettings(S, ctx)
 check("settings registered", S.byPage.events and #S.byPage.events >= 5 and #S.byPage.notifyEvents >= 10)
 
+-- Event sync (0.9.67): an event whose organizer arrives with a surname ("Sonarok Nimrison-Realm"
+-- in addon messages, "Sonarok-Realm" in his own packets) is stored and shown at once in every
+-- view; the sync button, its tooltip and the diagnostic section work.
+_G.date = _G.date or os.date
+me = "Anna-Realm"
+local mainRefreshed = 0
+ctx.refreshMain = function() mainRefreshed = mainRefreshed + 1 end
+ctx.ownerMayPost = function() return true end
+ctx.isOnline = function() return false end
+roster["Sonarok Nimrison-Realm"] = { displayName = "Sonarok Nimrison", class = "HUNTER", level = 50, online = true, target = "Sonarok" }
+ctx.isMember = function(name)
+    for key in pairs(roster) do if E.same(key, name) then return true end end
+    return false
+end
+local anna = _G.ForeverGuildEvents
+_G.ForeverGuildEvents = {}
+local repEv = E.create(G, "Sonarok-Realm", { cat = "rep", mode = "plan", title = "Bau der Baumrindenfurbolgs – Ruf farmen",
+    starts = now + 3 * 3600, model = "free", size = 5, targets = { { k = "f", id = 576, standing = 5, text = "Holzschlundfeste" } } }, now)
+local repPackets = E.packets(repEv)
+_G.ForeverGuildEvents = anna
+for _, packet in ipairs(repPackets) do
+    local changed, notes = E.receive(G, "Sonarok Nimrison-Realm", packet, { player = me, now = now, canPost = function() return true end })
+    if changed then UI.received(ctx, notes) end
+end
+flush()
+local foundRep
+for _, ev in ipairs(UI.collect(ctx)) do if ev.token == repEv.token then foundRep = ev end end
+check("event of an organizer with surname is shown", foundRep ~= nil)
+check("guild roster refreshed after receiving", mainRefreshed > 0)
+local inUpcoming = false
+for _, ev in ipairs(UI.upcoming(ctx, 10)) do if ev.token == repEv.token then inUpcoming = true end end
+check("listed under upcoming events of the guild roster", inUpcoming)
+ctx.factionName = function(id) return id == 576 and "Timbermaw Hold" or nil end
+check("faction name in the client's language", foundRep ~= nil and UI.targetName(ctx, foundRep.targets[1]):find("Timbermaw Hold", 1, true) ~= nil)
+check("own title kept unchanged", foundRep ~= nil and foundRep.title == "Bau der Baumrindenfurbolgs – Ruf farmen")
+for _, tab in ipairs({ "overview", "calendar", "mine", "organized" }) do
+    view.tab = tab
+    check("render " .. tab .. " after receiving", pcall(UI.render))
+end
+ctx.ownerMayPost = function() return false end
+local hiddenRep = true
+for _, ev in ipairs(UI.collect(ctx)) do if ev.token == repEv.token then hiddenRep = false end end
+check("organizer without posting right: hidden but kept", hiddenRep and E.all(G)[E.id(repEv.owner, repEv.token)] ~= nil)
+ctx.ownerMayPost = function() return true end
+check("sync button exists", view.sync ~= nil)
+check("sync tooltip builds", pcall(UI.syncTooltip, view.sync, ctx))
+now = now + 60
+UI.requestSync(ctx, true)
+UI.pump(ctx, true)
+local eqSent = false
+for _, packet in ipairs(sent) do if packet == "EQ" then eqSent = true end end
+check("sync request sent", eqSent)
+check("sync button shows the running sync (status dot)", view.sync.dot:IsShown())
+local okLines, lines = pcall(UI.diagnosticLines, ctx, "0.9.67")
+check("diagnostic section", okLines and table.concat(lines, "\n"):find("== Event sync ==", 1, true) ~= nil, lines)
+check("diagnostics list the event", okLines and table.concat(lines, "\n"):find(repEv.token, 1, true) ~= nil)
+
 flush()
 io.write(failures == 0 and "\nALL TESTS PASSED\n" or ("\n%d FAILURE(S)\n"):format(failures))
 os.exit(failures == 0 and 0 or 1)
