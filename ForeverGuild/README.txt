@@ -1,4 +1,4 @@
-ForeverGuild 0.9.70 · WoW Forever 1.60.1
+ForeverGuild 0.9.71 · WoW Forever 1.60.1
 
 Installation
 1. Den Ordner ForeverGuild aus der ZIP nach Interface/AddOns kopieren.
@@ -274,6 +274,12 @@ seltener nach (bis alle 10 Minuten), und „Spieler nicht online“-Meldungen
 dafür werden ausgeblendet. Lange stumme Partnerschaften gelten als inaktiv.
 Alle Gildenmitglieder sehen die Partnergilden. Bei einem anderen Realm
 weist das Fenster darauf hin, dass dies nur bei verbundenen Realms klappt.
+
+Neu in 0.9.71
+Event-Benachrichtigungen nur noch als Zeile im eigenen Chat (Namen in
+Klassenfarben, anklickbarer Eventname). Pop-ups gibt es im
+Eventplaner nur noch 30 und 15 Minuten vor Beginn – und nur für
+Organisator und bestätigte Teilnehmer.
 
 Neu in 0.9.70
 Gildenroster mit Gildennotiz und Aufenthaltsort, alle Spalten

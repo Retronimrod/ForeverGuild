@@ -982,7 +982,10 @@ function receivePacket(guild, sender, packet, ctx)
             if events.mayManage(ev, player) and not ev.stub then
                 local wasIn = old and old.state ~= "out"
                 if state ~= "out" and not wasIn then notes[#notes + 1] = { code = "signup", ev = ev, member = member, rev = rev }
-                elseif state == "out" and wasIn then notes[#notes + 1] = { code = "withdrawn", ev = ev, member = member, rev = rev } end
+                elseif state == "out" and wasIn then notes[#notes + 1] = { code = "withdrawn", ev = ev, member = member, rev = rev }
+                elseif state ~= "out" and wasIn and role and old.role ~= role then
+                    notes[#notes + 1] = { code = "role", ev = ev, member = member, rev = rev }
+                end
             end
             return true, notes
         end
@@ -1066,7 +1069,8 @@ function receivePacket(guild, sender, packet, ctx)
         if sid then series = { sid = sid, index = tonumber(sindex), total = tonumber(stotal), every = tonumber(severy) } end
         local mask, lootRev = num(f[25]) or 0, num(f[26]) or 0
         local fresh = not ev or ev.stub
-        local before = ev and not ev.stub and { starts = ev.starts, status = ev.status, lootRev = ev.lootRev or 0 }
+        local before = ev and not ev.stub and { starts = ev.starts, status = ev.status, lootRev = ev.lootRev or 0,
+            sig = events.headerSig(ev) }
         ev = ev or { owner = owner, token = token, signups = {}, decisions = {} }
         ev.stub = nil
         for key, value in pairs(fields) do if key ~= "title" then ev[key] = value end end
@@ -1101,7 +1105,10 @@ function receivePacket(guild, sender, packet, ctx)
                 if status == "cancelled" then notes[#notes + 1] = { code = "cancelled", ev = ev, rev = rev }
                 elseif status == "started" then notes[#notes + 1] = { code = "started", ev = ev, rev = rev } end
             end
-            if before.starts ~= ev.starts and status ~= "cancelled" then notes[#notes + 1] = { code = "moved", ev = ev, rev = rev } end
+            if before.starts ~= ev.starts and status ~= "cancelled" then notes[#notes + 1] = { code = "moved", ev = ev, rev = rev }
+            elseif status ~= "cancelled" and before.sig ~= events.headerSig(ev) then
+                notes[#notes + 1] = { code = "changed", ev = ev, rev = rev }
+            end
             if lootRev > before.lootRev then notes[#notes + 1] = { code = "loot", ev = ev, rev = lootRev } end
         end
         return true, notes
@@ -1129,6 +1136,8 @@ function receivePacket(guild, sender, packet, ctx)
     if not ev.stub and not authorized and not ev.via and rev ~= ev.rev then
         return reject("relayed part does not match the verified revision")
     end
+    -- Changed title, meeting point or texts of a known event: a note for its participants.
+    local textBefore = events.partText(ev, kind)
     if kind == "ET" then
         local title, place = events.clean(f[5], 52), events.clean(f[6], 60)
         if title == "" or title ~= f[5] then return reject("title") end
@@ -1151,6 +1160,11 @@ function receivePacket(guild, sender, packet, ctx)
         local list = {}
         for name in (f[5] or ""):gmatch("[^;]+") do if #list < 3 and #name <= 60 then list[#list + 1] = canon(name) end end
         ev.coorg = list
+    end
+    local mine = ev.signups[player]
+    if textBefore and partRev > 0 and not ev.stub and ev.status ~= "cancelled" and mine and mine.state ~= "out"
+        and textBefore ~= events.partText(ev, kind) then
+        notes[#notes + 1] = { code = "changed", ev = ev, rev = rev }
     end
     ev.parts[kind] = rev
     ev.partsVia[kind] = not authorized and sender or nil
@@ -1653,22 +1667,55 @@ function events.bindingParticipant(ev, player)
     return false
 end
 
--- Start reminders (default 15 minutes before) for binding participants. The key contains
--- the event, its start time and the character, so a moved event is reminded again, every
--- character at most once per start time, and a reload never repeats it (events.once).
+-- Start reminders 30 and 15 minutes before the start, for binding participants only.
+-- Only the latest stage that is due is returned, so a late login shows the current
+-- reminder and never both. The key contains the event, its start time, the character
+-- and the stage: a moved event is reminded again for its new time, every character at
+-- most once per stage and start time, and a reload never repeats it (events.once).
+-- The 15-minute key keeps the format of 0.9.69/0.9.70, so updating does not repeat it.
+events.REMIND_STAGES = { 30 * 60, 15 * 60 }
 events.REMIND_BEFORE = 15 * 60
-function events.dueStartReminders(guild, player, now, lead)
-    lead = lead or events.REMIND_BEFORE
+function events.reminderKey(id, starts, player, lead)
+    local key = ("start:%s:%.0f:%s"):format(id, starts, tostring(player))
+    if lead ~= events.REMIND_BEFORE then key = key .. ":" .. math.floor(lead / 60) end
+    return key
+end
+
+function events.dueStartReminders(guild, player, now, stages)
+    if type(stages) == "number" then stages = { stages } end
+    stages = stages or events.REMIND_STAGES
     local list = {}
     for id, ev in pairs(events.all(guild)) do
-        if not ev.stub and ev.mode == "plan" and (ev.status == "open" or ev.status == "closed")
-            and now >= ev.starts - lead and now < ev.starts and events.bindingParticipant(ev, player) then
-            list[#list + 1] = { ev = ev, id = id, seconds = ev.starts - now,
-                key = ("start:%s:%.0f:%s"):format(id, ev.starts, tostring(player)) }
+        if not ev.stub and ev.mode == "plan" and (ev.status == "open" or ev.status == "closed") and ev.starts
+            and now < ev.starts and events.bindingParticipant(ev, player) then
+            local stage
+            for _, lead in ipairs(stages) do
+                if now >= ev.starts - lead and (not stage or lead < stage) then stage = lead end
+            end
+            if stage then
+                list[#list + 1] = { ev = ev, id = id, seconds = ev.starts - now, lead = stage, starts = ev.starts,
+                    key = events.reminderKey(id, ev.starts, player, stage) }
+            end
         end
     end
     table.sort(list, function(a, b) return a.ev.starts < b.ev.starts end)
     return list
+end
+
+-- Header fields whose change is reported to participants as "event changed" (date,
+-- status and loot have their own notes).
+function events.headerSig(ev)
+    local slots = ev.slots or {}
+    local fields = { ev.cat, ev.duration, ev.deadline, ev.minLevel, ev.maxLevel, ev.model, slots.T, slots.H, slots.D,
+        ev.size, ev.dungeon, ev.goal, ev.runs, ev.approve, ev.mask }
+    for index = 1, 15 do fields[index] = tostring(fields[index]) end
+    return table.concat(fields, "|")
+end
+
+-- Texts carried by a part packet, compared to report changes (nil for other parts).
+function events.partText(ev, kind)
+    if kind == "ET" then return (ev.title or "") .. "\1" .. (ev.place or "") end
+    if kind == "ED" or kind == "ER" then return (ev.desc or "") .. "\1" .. (ev.req or "") end
 end
 
 -- Migration of the former dungeon dates (BoardNotes kind "G") into the event view.

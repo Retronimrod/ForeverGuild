@@ -453,63 +453,130 @@ foreign.id, foreign.kind = E.id(foreign.owner, foreign.token), "event"
 UI.notify(ctx, "confirmed", foreign, nil, "confirmed:x:1")
 UI.notify(ctx, "confirmed", foreign, nil, "confirmed:x:1")
 check("notification de-duplicated", printed == 1, printed)
--- Start reminder: pop-up only for binding participants, once per character and start time.
-local toasts = {}
-local pushToast = UI.pushToast
-UI.pushToast = function(c, toastEntry) toasts[#toasts + 1] = toastEntry; return pushToast(c, toastEntry) end
+-- Sign-ups and changes: natural chat lines only (golden prefix, class color, clickable event name).
+local chat = {}
+_G.print = function(line) chat[#chat + 1] = line end
+_G.EventRegistry = { RegisterCallback = function() end }
+local link = "|Haddon:ForeverGuild:event:" .. foreign.id
+UI.notify(ctx, "moved", foreign, nil, "moved:x:1")
+check("moved: one local chat line", #chat == 1 and chat[1]:find("|cffffd100[ForeverGuild]|r", 1, true) == 1, chat[1])
+check("moved: natural text with the new date", chat[1] ~= nil and chat[1]:find(L["Your event “%s” has been moved to %s."]:format(
+    "|cffffd100" .. link .. "|h" .. UI.titleOf(foreign) .. "|h|r", UI.when(foreign.starts, now)), 1, true) ~= nil, chat[1])
+foreign.signups["Cora-Realm"] = { state = "in", role = "T", alt = "", note = "", rev = 1, at = now }
+UI.notify(ctx, "signup", foreign, "Cora-Realm", "signup:x:Cora:1")
+local cora = RAID_CLASS_COLORS and RAID_CLASS_COLORS.MAGE
+check("sign-up: name, event and role", chat[2] ~= nil and chat[2]:find("Cora", 1, true) ~= nil and chat[2]:find(L["Tank"], 1, true) ~= nil
+    and chat[2]:find(link, 1, true) ~= nil, chat[2])
+check("sign-up: name in class color", cora == nil or (chat[2] ~= nil and chat[2]:find(("|cff%02x%02x%02xCora|r"):format(
+    math.floor(cora.r * 255 + .5), math.floor(cora.g * 255 + .5), math.floor(cora.b * 255 + .5)), 1, true) ~= nil), chat[2])
+UI.notify(ctx, "role", foreign, "Cora-Realm", "role:x:Cora:2")
+check("role change: chat line", chat[3] ~= nil and chat[3]:find(L["Tank"], 1, true) ~= nil, chat[3])
+for _, code in ipairs({ "withdrawn", "confirmed", "rejected", "promoted", "changed", "cancelled" }) do
+    UI.notify(ctx, code, foreign, "Cora-Realm", code .. ":x:chat")
+end
+check("every change is one chat line", #chat == 9, #chat)
+check("no event pop-up frame for changes", _G.ForeverGuildEventNotice == nil and _G.ForeverGuildEventReminder == nil)
+UI.set("chat", false)
+UI.notify(ctx, "changed", foreign, nil, "changed:x:off")
+check("chat lines can be switched off", #chat == 9, #chat)
+UI.set("chat", nil)
+foreign.signups["Cora-Realm"] = nil
+_G.EventRegistry = nil
+_G.print = function() printed = printed + 1 end
+-- Start reminders: the only event pop-ups, for binding participants, 30 and 15 minutes before.
+local reminders = {}
+local remindStart = UI.remindStart
+UI.remindStart = function(c, due) reminders[#reminders + 1] = due; return remindStart(c, due) end
 local mine = foreign.signups[me]
 now = foreign.starts - 14 * 60
 printed = 0
 UI.tick(ctx)
-check("pending sign-up: no reminder", #toasts == 0, #toasts)
+check("pending sign-up: no reminder", #reminders == 0, #reminders)
 mine.state = "tent"
 foreign.decisions[me] = { d = "C", role = mine.role, mrev = mine.rev, drev = 1 }
 UI.tick(ctx)
-check("tentative sign-up: no reminder", #toasts == 0, #toasts)
+check("tentative sign-up: no reminder", #reminders == 0, #reminders)
 foreign.decisions[me] = { d = "W", role = mine.role, mrev = mine.rev, drev = 2 }
 mine.state = "in"
 UI.tick(ctx)
-check("waitlist: no reminder", #toasts == 0, #toasts)
+check("waitlist: no reminder", #reminders == 0, #reminders)
 foreign.decisions[me] = { d = "C", role = mine.role, mrev = mine.rev, drev = 3 }
 UI.tick(ctx)
-check("confirmed participant gets the reminder", #toasts == 1, #toasts)
-check("reminder text with the remaining time", toasts[1] ~= nil and toasts[1].title == L["Your event starts in %d minutes!"]:format(14), toasts[1] and toasts[1].title)
-check("reminder shows organizer and date", toasts[1] ~= nil and toasts[1].info:find(L["Organizer: %s"]:format("Bert"), 1, true) ~= nil, toasts[1] and toasts[1].info)
-check("reminder opens the event", toasts[1] ~= nil and toasts[1].id == E.id(foreign.owner, foreign.token))
+local frame = _G.ForeverGuildEventReminder
+check("confirmed participant gets the reminder", #reminders == 1 and frame ~= nil and frame:IsShown(), #reminders)
+check("late login: only the current reminder (15 minutes), not both", #reminders == 1 and reminders[1].lead == 15 * 60)
+check("15 minutes: golden heading", frame.brand:GetText() == L["ForeverGuild – Your event starts soon!"], frame.brand:GetText())
+check("15 minutes: real remaining time", frame.headline:GetText() == L["It starts in %d minutes:"]:format(14), frame.headline:GetText())
+check("15 minutes: event, start and role", frame.name:GetText() == UI.titleOf(foreign)
+    and frame.info:GetText():find(L["Start: %s"]:format(UI.clock(foreign.starts)), 1, true) ~= nil
+    and (mine.role == nil or frame.info:GetText():find(L["Your role: %s"]:format(L[({ T = "Tank", H = "Healer", D = "DPS" })[mine.role]]), 1, true) ~= nil),
+    frame.info:GetText())
+check("15 minutes without meeting point: fallback advice", frame.advice:GetText() == L["Please get going and coordinate with your group leader if needed."], tostring(frame.advice:GetText()) .. " / place=" .. tostring(foreign.place))
+check("15 minutes: view, whisper organizer, close", frame.open:IsShown() and frame.whisper:IsShown() and frame.close:IsShown())
+check("reminder opaque, catches the mouse and closes with Escape", (function()
+    for _, name in ipairs(_G.UISpecialFrames) do if name == "ForeverGuildEventReminder" then return true end end
+    return false
+end)())
 check("no chat line for the reminder", printed == 0, printed)
 UI.tick(ctx)
-check("reminder not repeated (also not after a reload: saved key)", #toasts == 1, #toasts)
+check("reminder not repeated (also not after a reload: saved key)", #reminders == 1, #reminders)
+frame.open:Click()
+check("view event closes the reminder", not frame:IsShown())
+-- Moved event: new times; the 30-minute reminder, then the 15-minute one.
 foreign.starts = foreign.starts + 3600
-now = foreign.starts - 10 * 60
+foreign.place = "Eingang Stratholme"
+now = foreign.starts - 25 * 60
 UI.tick(ctx)
-check("moved event: reminder again for the new time", #toasts == 2, #toasts)
-foreign.starts = foreign.starts + 3600
-now = foreign.starts - 5 * 60
-foreign.status = "cancelled"
+check("moved event: 30-minute reminder for the new time", #reminders == 2 and reminders[2].lead == 30 * 60, #reminders)
+check("30 minutes: heading and remaining time", frame.brand:GetText() == L["ForeverGuild – Event reminder"]
+    and frame.headline:GetText() == L["Your event starts in %d minutes!"]:format(25), frame.headline:GetText())
+check("30 minutes: organizer, no whisper button", frame.info:GetText():find("Bert", 1, true) ~= nil and not frame.whisper:IsShown(),
+    frame.info:GetText())
+now = foreign.starts - 12 * 60
 UI.tick(ctx)
-check("cancelled event: no reminder", #toasts == 2, #toasts)
-foreign.status = "open"
+check("then the 15-minute reminder", #reminders == 3 and reminders[3].lead == 15 * 60, #reminders)
+check("the 15-minute reminder replaces the shown 30-minute one", frame:IsShown() and frame.headline:GetText() == L["It starts in %d minutes:"]:format(12))
+check("with meeting point: meeting point and advice", frame.info:GetText():find("Eingang Stratholme", 1, true) ~= nil
+    and frame.advice:GetText() == L["Please head to the agreed meeting point now so you can start on time."])
+UI.tick(ctx)
+check("each stage only once", #reminders == 3, #reminders)
+foreign.place = nil
+-- Withdrawal removes the shown reminder; cancelled, past and switched-off events get none.
 mine.state = "out"
 mine.rev = mine.rev + 1
 UI.tick(ctx)
-check("withdrawn: no reminder", #toasts == 2, #toasts)
-now = foreign.starts + 60
+check("withdrawn: shown reminder disappears", not frame:IsShown())
+foreign.starts = foreign.starts + 3600
+now = foreign.starts - 5 * 60
+UI.tick(ctx)
+check("withdrawn: no reminder", #reminders == 3, #reminders)
 mine.state = "in"
 foreign.decisions[me] = { d = "C", role = mine.role, mrev = mine.rev, drev = 4 }
+foreign.status = "cancelled"
 UI.tick(ctx)
-check("past event: no reminder", #toasts == 2, #toasts)
+check("cancelled event: no reminder", #reminders == 3, #reminders)
+foreign.status = "open"
+now = foreign.starts + 60
+UI.tick(ctx)
+check("past event: no reminder", #reminders == 3, #reminders)
 UI.set("remind15", false)
+UI.set("remind30", false)
 foreign.starts = now + 600
 UI.tick(ctx)
-check("reminder can be switched off", #toasts == 2, #toasts)
+check("reminders can be switched off", #reminders == 3, #reminders)
 UI.set("remind15", nil)
+UI.set("remind30", nil)
+UI.tick(ctx)
+check("switched on again: reminder for the current time", #reminders == 4 and frame:IsShown(), #reminders)
+frame.close:Click()
+check("close hides the reminder", not frame:IsShown())
 -- New events: one chat line with golden prefix and clickable name, no pop-up.
 local lines = {}
 _G.print = function(line) lines[#lines + 1] = line end
 local newEv = E.create(G, "Cora-Realm", { cat = "dungeon", mode = "plan", title = "Stratholme", starts = now + 86400,
     model = "dungeon", slots = { T = 1, H = 1, D = 3 }, ownerRole = "T", dungeon = 25 }, now)
 _G.EventRegistry = { RegisterCallback = function() end }
-local toastsBefore = #toasts
+local remindersBefore = #reminders
 UI.received(ctx, { { code = "new", ev = newEv, rev = 1 } })
 UI.received(ctx, { { code = "new", ev = newEv, rev = 1 } })
 check("new event: exactly one chat line", #lines == 1, #lines)
@@ -517,7 +584,7 @@ check("golden ForeverGuild prefix", lines[1] ~= nil and lines[1]:find("|cffffd10
 check("organizer, title and date in the line", lines[1] ~= nil and lines[1]:find("Cora", 1, true) ~= nil
     and lines[1]:find("Stratholme", 1, true) ~= nil and lines[1]:find(UI.when(newEv.starts, now), 1, true) ~= nil)
 check("event name is a link to the details", lines[1] ~= nil and lines[1]:find("|Haddon:ForeverGuild:event:" .. E.id(newEv.owner, newEv.token), 1, true) ~= nil)
-check("new event: no pop-up", #toasts == toastsBefore, #toasts)
+check("new event: no pop-up", #reminders == remindersBefore and not frame:IsShown(), #reminders)
 _G.EventRegistry = nil
 UI.set("announce", false)
 local other = E.create(G, "Cora-Realm", { cat = "dungeon", mode = "plan", title = "Scholomance", starts = now + 86400,
@@ -526,7 +593,7 @@ UI.received(ctx, { { code = "new", ev = other, rev = 1 } })
 check("announcement can be switched off", #lines == 1, #lines)
 UI.set("announce", nil)
 _G.print = function() printed = printed + 1 end
-UI.pushToast = pushToast
+UI.remindStart = remindStart
 
 -- Menu closes with Escape-able frame and the view.
 check("menu frame is opaque and registered for Escape", _G.ForeverGuildEventMenu ~= nil)
@@ -543,7 +610,7 @@ check("legacy date taken over", closedLegacy ~= nil, wizard.error:GetText())
 -- Settings page registers.
 local S = addon.settingsUI
 UI.registerSettings(S, ctx)
-check("settings registered", S.byPage.events and #S.byPage.events >= 5 and #S.byPage.notifyEvents >= 8)
+check("settings registered", S.byPage.events and #S.byPage.events >= 5 and #S.byPage.notifyEvents >= 7)
 local keys = {}
 for _, option in ipairs(S.byPage.notifyEvents or {}) do keys[option.label] = option end
 check("option: announce new events in the chat (default on)", keys[L["Announce new events in the chat"]] ~= nil and keys[L["Announce new events in the chat"]].default == true)

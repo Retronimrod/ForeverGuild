@@ -51,7 +51,7 @@ local MONTHS = { "January", "February", "March", "April", "May", "June", "July",
 UI.defaults = { view = "overview", runtime = 60, match = true, sound = true, popup = true, chat = true,
     partners = true, fitsOnly = false, archiveDone = true, keepDays = 30, combat = false,
     r1440 = false, r60 = true, r30 = false, r15 = true, r0 = true, prefRoles = "",
-    announce = true, remind15 = true, remindSound = false }
+    announce = true, remind30 = true, remind15 = true, remindSound = false }
 
 function UI.setting(key)
     local saved = ForeverGuildSettings and ForeverGuildSettings.events
@@ -324,95 +324,55 @@ function UI.missingText(ev)
 end
 
 -- Notifications -------------------------------------------------------------------------------------
-local toast, queue = nil, {}
 local NOTE_TEXT = {
     new = "New event: %s", signup = "New sign-up: %s", withdrawn = "%s has withdrawn",
     confirmed = "Your sign-up was confirmed", rejected = "Your sign-up was declined",
     waitlist = "You are on the waitlist", promoted = "A place became free – you are in!",
     moved = "The date has changed", cancelled = "The event was cancelled", started = "The event has started",
-    loot = "The loot agreement has changed", soon = "%s",
+    loot = "The loot agreement has changed", soon = "%s", role = "Role changed: %s", changed = "The event was changed",
 }
+-- Local chat lines (never the guild chat). %s: event name (link), names in class colors.
+local CHAT_TEXT = {
+    signup = "%s has signed up for your event “%s”.", signupRole = "%s has signed up for your event “%s” as %s.",
+    withdrawn = "%s has withdrawn from your event “%s”.", role = "%s now takes part in your event “%s” as %s.",
+    confirmed = "Your sign-up for “%s” was confirmed.", rejected = "Your sign-up for “%s” was declined.",
+    waitlist = "You are on the waitlist for “%s”.", promoted = "A place became free: you moved up from the waitlist for “%s”.",
+    changed = "Your event “%s” has been changed.", moved = "Your event “%s” has been moved to %s.",
+    cancelled = "Your event “%s” has been cancelled.", started = "Your event “%s” has started.",
+    loot = "The loot agreement of your event “%s” has changed.",
+}
+local CHAT_PREFIX = "|cffffd100[ForeverGuild]|r "
 
-local function showNext(ctx)
-    if not toast or toast:IsShown() or #queue == 0 then return end
-    if InCombatLockdown and InCombatLockdown() and not UI.setting("combat") then
-        C_Timer.After(5, function() showNext(ctx) end)
-        return
+-- Character name in its class color (light when the class is unknown).
+function UI.coloredName(ctx, name)
+    local c = ctx.member and UI.classColor(ctx, name) or LIGHT
+    return ("|cff%02x%02x%02x%s|r"):format(math.floor(c[1] * 255 + .5), math.floor(c[2] * 255 + .5),
+        math.floor(c[3] * 255 + .5), ctx.displayName(name))
+end
+
+-- Event name as a link that opens the details (plain text where the client has no SetItemRef callback).
+function UI.eventLink(ev)
+    local title = UI.titleOf(ev)
+    if not (EventRegistry and EventRegistry.RegisterCallback) then return title end
+    return ("|cffffd100|Haddon:ForeverGuild:event:%s|h%s|h|r"):format(events.id(ev.owner, ev.token), title)
+end
+
+function UI.chatLine(ctx, code, ev, member)
+    local link = UI.eventLink(ev)
+    if code == "new" then
+        return L["%s has planned a new event: %s – %s."]:format(UI.coloredName(ctx, ev.owner), link, UI.when(ev.starts, ctx.clock()))
+    elseif code == "signup" or code == "role" then
+        local signup = member and ev.signups and ev.signups[member]
+        local role = signup and ROLE_NAMES[signup.role or ""]
+        if not role then return code == "signup" and L[CHAT_TEXT.signup]:format(UI.coloredName(ctx, member), link) or nil end
+        return L[code == "role" and CHAT_TEXT.role or CHAT_TEXT.signupRole]:format(UI.coloredName(ctx, member), link, L[role])
+    elseif code == "withdrawn" then
+        return L[CHAT_TEXT.withdrawn]:format(UI.coloredName(ctx, member), link)
+    elseif code == "moved" then
+        return L[CHAT_TEXT.moved]:format(link, UI.when(ev.starts, ctx.clock()))
+    elseif CHAT_TEXT[code] then
+        return L[CHAT_TEXT[code]]:format(link)
     end
-    local entry = table.remove(queue, 1)
-    toast.entry = entry
-    toast.headline:SetText(entry.title)
-    toast.name:SetText(entry.name or "")
-    toast.info:SetText(entry.info or "")
-    toast.icon:SetTexture(entry.icon or ctx.icon)
-    toast.open:SetShown(entry.id ~= nil or entry.open ~= nil)
-    toast.open:SetText(entry.openLabel or L["Open event"])
-    toast:Show()
-    toast.serial = (toast.serial or 0) + 1
-    local serial = toast.serial
-    C_Timer.After(16, function()
-        if toast.serial == serial and toast:IsShown() and not toast:IsMouseOver() then
-            toast:Hide()
-            showNext(ctx)
-        end
-    end)
-end
-
-local function buildToast(ctx)
-    if toast then return end
-    toast = CreateFrame("Frame", "ForeverGuildEventNotice", UIParent, "BackdropTemplate")
-    toast:SetSize(360, 150)
-    toast:SetPoint("TOP", 0, -150)
-    toast:SetFrameStrata("DIALOG")
-    toast:SetClampedToScreen(true)
-    -- Fully opaque and catches the mouse, so nothing behind it can be clicked.
-    local base = toast:CreateTexture(nil, "BACKGROUND", nil, -8)
-    base:SetPoint("TOPLEFT", 5, -5)
-    base:SetPoint("BOTTOMRIGHT", -5, 5)
-    base:SetColorTexture(.075, .055, .04, 1)
-    toast:SetBackdrop({ edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border", edgeSize = 24,
-        insets = { left = 6, right = 6, top = 6, bottom = 6 } })
-    toast:EnableMouse(true)
-    toast:Hide()
-    toast.icon = toast:CreateTexture(nil, "ARTWORK")
-    toast.icon:SetSize(36, 36)
-    toast.icon:SetPoint("TOPLEFT", 17, -17)
-    toast.icon:SetTexCoord(.06, .94, .06, .94)
-    local brand = text(toast, "GameFontDisableSmall")
-    brand:SetPoint("TOPLEFT", toast.icon, "TOPRIGHT", 10, 0)
-    brand:SetText(L["ForeverGuild · Groups & events"])
-    toast.headline = text(toast, "GameFontNormal", "LEFT", true)
-    toast.headline:SetPoint("TOPLEFT", brand, "BOTTOMLEFT", 0, -3)
-    toast.headline:SetPoint("RIGHT", -16, 0)
-    toast.name = text(toast, "GameFontHighlight")
-    toast.name:SetPoint("TOPLEFT", 17, -64)
-    toast.name:SetPoint("RIGHT", -16, 0)
-    toast.info = text(toast, "GameFontHighlightSmall", "LEFT", true)
-    toast.info:SetPoint("TOPLEFT", toast.name, "BOTTOMLEFT", 0, -4)
-    toast.info:SetPoint("RIGHT", -16, 0)
-    color(toast.info, { .85, .77, .63 })
-    local close = ctx.button(toast, L["Close"], 96, 0, 0, function()
-        toast:Hide()
-        showNext(ctx)
-    end)
-    close:ClearAllPoints()
-    close:SetPoint("BOTTOMRIGHT", -15, 13)
-    toast.open = ctx.button(toast, L["Open event"], 120, 0, 0, function()
-        local entry = toast.entry
-        toast:Hide()
-        if entry and entry.open then entry.open() elseif entry and entry.id then ctx.openEvent(entry.id) end
-        showNext(ctx)
-    end)
-    toast.open:ClearAllPoints()
-    toast.open:SetPoint("BOTTOMLEFT", 15, 13)
-end
-
--- Generic pop-up for other ForeverGuild modules (e.g. guild bank requests).
-function UI.pushToast(ctx, entry)
-    buildToast(ctx)
-    queue[#queue + 1] = entry
-    while #queue > 6 do table.remove(queue, 1) end
-    showNext(ctx)
 end
 
 -- New events: one local chat line (golden prefix, clickable event name), no pop-up, no
@@ -422,23 +382,209 @@ function UI.announceNew(ctx, ev)
     local announce = UI.setting("announce")
     if saved and saved.announce == nil and saved.match == false then announce = false end -- former option
     if not announce or not UI.preferredCategory(ev.cat) then return end
-    local id = events.id(ev.owner, ev.token)
-    local title = UI.titleOf(ev)
-    local name = (EventRegistry and EventRegistry.RegisterCallback)
-        and ("|cffffd100|Haddon:ForeverGuild:event:%s|h[%s]|h|r"):format(id, title) or title
-    print(("|cffffd100[ForeverGuild]|r " .. L["%s has planned a new event: %s – %s."]):format(
-        ctx.displayName(ev.owner), name, UI.when(ev.starts, ctx.clock())))
+    print(CHAT_PREFIX .. UI.chatLine(ctx, "new", ev))
 end
 
--- Start reminder: pop-up only for binding participants (organizer or confirmed).
-function UI.remindStart(ctx, reminder)
-    local ev, now = reminder.ev, ctx.clock()
-    local minutes = math.max(1, math.ceil(reminder.seconds / 60))
-    local title = minutes == 1 and L["Your event starts in one minute!"] or L["Your event starts in %d minutes!"]:format(minutes)
+-- Start reminders 30 and 15 minutes before the start ------------------------------------------------------
+-- The only pop-ups of the event planner, only for binding participants (organizer or
+-- confirmed). Opaque, bronze frame with the activity artwork; it catches the mouse (no
+-- click-through), can be moved, closes with Escape and disappears by itself at the start.
+local reminder, reminderQueue = nil, {}
+
+-- The own role in an event (organizer: the organizer role).
+function UI.myRole(ev, player)
+    if events.same(ev.owner, player) then return ev.ownerRole end
+    for _, entry in ipairs(events.roster(ev).entries) do
+        if events.same(entry.name, player) then return entry.role end
+    end
+end
+
+-- Still due: same event and start time, not cancelled, deleted or started, still binding.
+function UI.reminderValid(ctx, entry)
+    local ev, guild = entry and entry.ev, ctx.guild()
+    return ev ~= nil and guild ~= nil and events.all(guild)[entry.id] == ev and not ev.stub and ev.starts == entry.starts
+        and (ev.status == "open" or ev.status == "closed") and ctx.clock() < ev.starts
+        and events.bindingParticipant(ev, ctx.player())
+end
+
+function UI.reminderTexts(ctx, entry)
+    local ev = entry.ev
+    local minutes = math.max(1, math.ceil((ev.starts - ctx.clock()) / 60))
+    local soon = entry.lead <= events.REMIND_BEFORE
+    local brand = soon and L["ForeverGuild – Your event starts soon!"] or L["ForeverGuild – Event reminder"]
+    local headline
+    if soon then
+        headline = minutes == 1 and L["It starts in one minute:"] or L["It starts in %d minutes:"]:format(minutes)
+    else
+        headline = minutes == 1 and L["Your event starts in one minute!"] or L["Your event starts in %d minutes!"]:format(minutes)
+    end
+    local place = ev.place ~= "" and ev.place or nil
+    local lines = { L["Start: %s"]:format(UI.clock(ev.starts)) }
+    local role = ROLE_NAMES[UI.myRole(ev, ctx.player()) or ""]
+    if role then lines[#lines + 1] = L["Your role: %s"]:format(L[role]) end
+    if not soon then
+        lines[#lines + 1] = L["Organizer: %s"]:format(UI.coloredName(ctx, ev.owner))
+    elseif place then
+        lines[#lines + 1] = L["Meeting point: %s"]:format(place)
+    end
+    local advice
+    if soon then
+        advice = place and L["Please head to the agreed meeting point now so you can start on time."]
+            or L["Please get going and coordinate with your group leader if needed."]
+    end
+    return { brand = brand, headline = headline, info = table.concat(lines, "\n"), advice = advice, soon = soon }
+end
+
+-- Buttons as wide as their caption (never cut).
+local function fitButton(button, minimum)
+    local label = button.GetFontString and button:GetFontString()
+    local width = label and label.GetStringWidth and label:GetStringWidth() or 0
+    button:SetWidth(math.max(minimum, (width or 0) + 28))
+end
+
+local function buildReminder(ctx)
+    if reminder then return end
+    reminder = CreateFrame("Frame", "ForeverGuildEventReminder", UIParent, "BackdropTemplate")
+    reminder:SetSize(420, 240)
+    reminder:SetPoint("TOP", 0, -140)
+    reminder:SetFrameStrata("DIALOG")
+    reminder:SetToplevel(true)
+    reminder:SetClampedToScreen(true)
+    reminder:EnableMouse(true)
+    reminder:SetMovable(true)
+    reminder:RegisterForDrag("LeftButton")
+    reminder:SetScript("OnDragStart", reminder.StartMoving)
+    reminder:SetScript("OnDragStop", reminder.StopMovingOrSizing)
+    local base = reminder:CreateTexture(nil, "BACKGROUND", nil, -8)
+    base:SetPoint("TOPLEFT", 4, -4)
+    base:SetPoint("BOTTOMRIGHT", -4, 4)
+    base:SetColorTexture(.075, .055, .04, 1)
+    reminder.art = reminder:CreateTexture(nil, "BACKGROUND", nil, -7)
+    reminder.art:SetPoint("TOPLEFT", 4, -4)
+    reminder.art:SetPoint("BOTTOMRIGHT", -4, 4)
+    reminder.art:SetAlpha(.5)
+    local shade = reminder:CreateTexture(nil, "BACKGROUND", nil, -6)
+    shade:SetAllPoints(reminder.art)
+    shade:SetColorTexture(0, 0, 0, .45)
+    reminder:SetBackdrop({ edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border", edgeSize = 16,
+        insets = { left = 4, right = 4, top = 4, bottom = 4 } })
+    reminder:SetBackdropBorderColor(.72, .53, .27)
+    reminder.icon = reminder:CreateTexture(nil, "ARTWORK")
+    reminder.icon:SetSize(42, 42)
+    reminder.icon:SetPoint("TOPLEFT", 16, -16)
+    reminder.icon:SetTexCoord(.06, .94, .06, .94)
+    reminder.brand = text(reminder, "GameFontNormal", "LEFT", true)
+    reminder.brand:SetPoint("TOPLEFT", reminder.icon, "TOPRIGHT", 10, 0)
+    reminder.brand:SetPoint("RIGHT", -16, 0)
+    reminder.headline = text(reminder, "GameFontNormalLarge", "LEFT", true)
+    reminder.headline:SetPoint("TOPLEFT", reminder.brand, "BOTTOMLEFT", 0, -4)
+    reminder.headline:SetPoint("RIGHT", -16, 0)
+    color(reminder.headline, { 1, .93, .55 })
+    reminder.name = text(reminder, "GameFontHighlightLarge", "LEFT", true)
+    reminder.name:SetPoint("TOPLEFT", 16, -72)
+    reminder.name:SetPoint("RIGHT", -16, 0)
+    reminder.info = text(reminder, "GameFontHighlight", "LEFT", true)
+    reminder.info:SetPoint("TOPLEFT", reminder.name, "BOTTOMLEFT", 0, -6)
+    reminder.info:SetPoint("RIGHT", -16, 0)
+    color(reminder.info, LIGHT)
+    reminder.advice = text(reminder, "GameFontHighlightSmall", "LEFT", true)
+    reminder.advice:SetPoint("TOPLEFT", reminder.info, "BOTTOMLEFT", 0, -8)
+    reminder.advice:SetPoint("RIGHT", -16, 0)
+    color(reminder.advice, { .85, .77, .63 })
+    reminder.open = ctx.button(reminder, L["View event"], 120, 0, 0, function()
+        local entry = reminder.entry
+        reminder:Hide()
+        if entry then ctx.openEvent(entry.id) end
+    end)
+    reminder.open:ClearAllPoints()
+    reminder.open:SetPoint("BOTTOMLEFT", 15, 14)
+    reminder.whisper = ctx.button(reminder, L["Whisper organizer"], 150, 0, 0, function()
+        local entry = reminder.entry
+        if entry and ctx.whisper then ctx.whisper(entry.ev.owner) end
+    end)
+    reminder.whisper:ClearAllPoints()
+    reminder.whisper:SetPoint("LEFT", reminder.open, "RIGHT", 6, 0)
+    reminder.close = ctx.button(reminder, L["Close"], 90, 0, 0, function() reminder:Hide() end)
+    reminder.close:ClearAllPoints()
+    reminder.close:SetPoint("BOTTOMRIGHT", -15, 14)
+    fitButton(reminder.open, 120)
+    fitButton(reminder.whisper, 150)
+    fitButton(reminder.close, 90)
+    reminder:SetScript("OnHide", function() UI.nextReminder(ctx) end)
+    tinsert(UISpecialFrames, "ForeverGuildEventReminder")
+    reminder:Hide()
+end
+
+-- Texts, artwork and height for the shown reminder (the height follows the texts).
+function UI.updateReminder(ctx)
+    local entry = reminder and reminder.entry
+    if not entry then return end
+    local ev = entry.ev
+    local texts = UI.reminderTexts(ctx, entry)
+    reminder.brand:SetText(texts.brand)
+    reminder.headline:SetText(texts.headline)
+    reminder.name:SetText(UI.titleOf(ev))
+    reminder.info:SetText(texts.info)
+    reminder.advice:SetText(texts.advice or "")
+    reminder.advice:SetShown(texts.advice ~= nil)
+    reminder.icon:SetTexture((events.byCategory[ev.cat] or events.byCategory.other).icon)
+    local art, aspect = UI.banner(ev)
+    reminder.art:SetTexture(art)
+    local own = events.same(ev.owner, ctx.player())
+    reminder.whisper:SetShown(texts.soon and not own)
+    local function height(label) return label:IsShown() and (label:GetStringHeight() or 0) or 0 end
+    local total = 72 + height(reminder.name) + 6 + height(reminder.info) + (texts.advice and 8 + height(reminder.advice) or 0) + 56
+    reminder:SetHeight(math.max(200, total))
+    UI.fitArt(reminder.art, aspect, reminder:GetWidth() - 8, reminder:GetHeight() - 8)
+end
+
+-- Next queued reminder that is still due; waits for the end of combat unless allowed.
+function UI.nextReminder(ctx)
+    if not reminder or reminder:IsShown() or reminder.waiting then return end
+    while #reminderQueue > 0 and not UI.reminderValid(ctx, reminderQueue[1]) do table.remove(reminderQueue, 1) end
+    if #reminderQueue == 0 then return end
+    if InCombatLockdown and InCombatLockdown() and not UI.setting("combat") then
+        reminder.waiting = true
+        C_Timer.After(5, function() reminder.waiting = nil; UI.nextReminder(ctx) end)
+        return
+    end
+    reminder.entry = table.remove(reminderQueue, 1)
+    UI.updateReminder(ctx)
+    reminder:Show()
     if UI.setting("remindSound") and PlaySound and SOUNDKIT and SOUNDKIT.TELL_MESSAGE then pcall(PlaySound, SOUNDKIT.TELL_MESSAGE) end
-    UI.pushToast(ctx, { title = title, name = UI.titleOf(ev),
-        info = UI.when(ev.starts, now) .. "\n" .. L["Organizer: %s"]:format(ctx.displayName(ev.owner)),
-        id = events.id(ev.owner, ev.token), icon = (events.byCategory[ev.cat] or events.byCategory.other).icon })
+    reminder.serial = (reminder.serial or 0) + 1
+    local serial = reminder.serial
+    local function refresh()
+        if reminder.serial ~= serial or not reminder:IsShown() then return end
+        if not UI.reminderValid(ctx, reminder.entry) then reminder:Hide(); return end
+        UI.updateReminder(ctx)
+        C_Timer.After(5, refresh)
+    end
+    C_Timer.After(5, refresh)
+end
+
+-- A later stage of the same event replaces a queued or shown earlier one.
+function UI.remindStart(ctx, entry)
+    buildReminder(ctx)
+    for index = #reminderQueue, 1, -1 do
+        if reminderQueue[index].id == entry.id then table.remove(reminderQueue, index) end
+    end
+    if reminder:IsShown() and reminder.entry and reminder.entry.id == entry.id then
+        reminder.entry = entry
+        UI.updateReminder(ctx)
+        return
+    end
+    reminderQueue[#reminderQueue + 1] = entry
+    UI.nextReminder(ctx)
+end
+
+-- Withdrawn, declined, moved, cancelled or deleted: pending reminders disappear right away.
+function UI.checkReminder(ctx)
+    if not reminder then return end
+    for index = #reminderQueue, 1, -1 do
+        if not UI.reminderValid(ctx, reminderQueue[index]) then table.remove(reminderQueue, index) end
+    end
+    if reminder:IsShown() and not UI.reminderValid(ctx, reminder.entry) then reminder:Hide() end
 end
 
 -- Entry in the shared notification store (overview, tab counters, minimap letter).
@@ -447,7 +593,7 @@ function UI.storeNotice(ctx, code, ev, member, key)
     local guild, now = ctx.guild(), ctx.clock()
     local title = L[NOTE_TEXT[code] or "%s"]
     if code == "new" then title = title:format(UI.categoryLabel(ev))
-    elseif code == "signup" or code == "withdrawn" then title = title:format(ctx.displayName(member)) end
+    elseif code == "signup" or code == "withdrawn" or code == "role" then title = title:format(ctx.displayName(member)) end
     local id = events.id(ev.owner, ev.token)
     addon.notices.addEvent(guild, key, { code = code, key = id, eventId = id, title = title,
         detail = ("%s  ·  %s  ·  %s"):format(UI.titleOf(ev), UI.when(ev.starts, now), L["Organizer: %s"]:format(ctx.displayName(ev.owner))),
@@ -459,26 +605,10 @@ function UI.notify(ctx, code, ev, member, key)
     if not guild or not events.once(guild, key, now) then return end
     UI.storeNotice(ctx, code, ev, member, key)
     if code == "new" then UI.announceNew(ctx, ev); return end
-    local title = L[NOTE_TEXT[code] or "%s"]
-    if code == "new" then title = title:format(UI.categoryLabel(ev))
-    elseif code == "signup" or code == "withdrawn" then title = title:format(ctx.displayName(member)) end
-    local name = UI.titleOf(ev)
-    local roster = ev.rosterCache or events.roster(ev)
-    local capacity = roster.counts.capacity
-    local info = UI.when(ev.starts, now) .. "  ·  " .. L["Organizer: %s"]:format(ctx.displayName(ev.owner))
-    if capacity then info = info .. "\n" .. L["Participants: %d/%d"]:format(roster.counts.total, capacity) end
-    if code == "soon" then title = member end
-    if UI.setting("chat") then
-        print(("|cffffd100ForeverGuild|r · %s – %s (%s)"):format(title, name, UI.when(ev.starts, now)))
-    end
-    if UI.setting("sound") and PlaySound and SOUNDKIT and SOUNDKIT.TELL_MESSAGE then pcall(PlaySound, SOUNDKIT.TELL_MESSAGE) end
-    if UI.setting("popup") then
-        buildToast(ctx)
-        queue[#queue + 1] = { title = title, name = name, info = info, id = events.id(ev.owner, ev.token),
-            icon = (events.byCategory[ev.cat] or events.byCategory.other).icon }
-        while #queue > 6 do table.remove(queue, 1) end
-        showNext(ctx)
-    end
+    -- Sign-ups and changes: only a local chat line (no pop-up, no sound, nothing in the guild chat).
+    if not UI.setting("chat") then return end
+    local line = UI.chatLine(ctx, code, ev, member)
+    if line then print(CHAT_PREFIX .. line) end
 end
 
 -- Called by the message handler with the notifications of Events.receive.
@@ -494,7 +624,7 @@ function UI.received(ctx, notes)
                 local fits = not ((ev.minLevel and level < ev.minLevel) or (ev.maxLevel and level > ev.maxLevel))
                 if fits or not UI.setting("fitsOnly") then UI.notify(ctx, "new", ev, nil, "new:" .. events.id(ev.owner, ev.token)) end
             end
-        elseif note.code == "signup" or note.code == "withdrawn" then
+        elseif note.code == "signup" or note.code == "withdrawn" or note.code == "role" then
             if events.mayManage(ev, me) then
                 if not ev.approve and note.code == "signup" then UI.reconcileAndSend(ctx, ev) end
                 if note.code == "withdrawn" then UI.reconcileAndSend(ctx, ev) end
@@ -556,14 +686,18 @@ function UI.tick(ctx)
     end
     local keep = math.max(7, UI.setting("keepDays"))
     events.tick(guild, me, now, ctx.send, keep)
-    if UI.setting("remind15") then
-        for _, reminder in ipairs(events.dueStartReminders(guild, me, now)) do
-            local ev = reminder.ev
-            if not ctx.hidden(ev) and UI.ownerAllowed(ctx, ev) and events.once(guild, reminder.key, now) then
-                UI.remindStart(ctx, reminder)
+    local stages = {}
+    if UI.setting("remind30") then stages[#stages + 1] = 30 * 60 end
+    if UI.setting("remind15") then stages[#stages + 1] = events.REMIND_BEFORE end
+    if #stages > 0 then
+        for _, due in ipairs(events.dueStartReminders(guild, me, now, stages)) do
+            local ev = due.ev
+            if not ctx.hidden(ev) and UI.ownerAllowed(ctx, ev) and events.once(guild, due.key, now) then
+                UI.remindStart(ctx, due)
             end
         end
     end
+    UI.checkReminder(ctx)
     UI.updateBadge(ctx)
 end
 
@@ -2227,16 +2361,19 @@ function UI.registerSettings(S, ctx)
     option("notifyEvents", "announce", L["Announce new events in the chat"],
         L["A line in your own chat window with organizer, date and a clickable event name. No pop-up, no sound, nothing in the guild chat."],
         { keywords = "chat neu new" })
+    option("notifyEvents", "chat", L["Chat lines about sign-ups and changes"],
+        L["Sign-ups, withdrawals, role changes, confirmations and changed, moved or cancelled events: one line in your own chat window. No pop-up, no sound, nothing in the guild chat."],
+        { keywords = "chat anmeldung signup" })
+    option("notifyEvents", "remind30", L["Show an event reminder 30 minutes before the start"],
+        L["Only for events you organize or are confirmed for; not for tentative, pending or waitlisted sign-ups."],
+        { keywords = "erinnerung reminder popup" })
     option("notifyEvents", "remind15", L["Show an event reminder 15 minutes before the start"],
         L["Only for events you organize or are confirmed for; not for tentative, pending or waitlisted sign-ups."],
-        { keywords = "erinnerung reminder" })
+        { keywords = "erinnerung reminder popup" })
     option("notifyEvents", "remindSound", L["Play a reminder sound"], L["Plays the whisper sound of the client with the reminder."],
         { keywords = "sound ton audio" })
-    option("notifyEvents", "popup", L["Pop-ups about sign-ups and changes"],
-        L["For example confirmations, cancellations and changed dates. New events are never shown as a pop-up."])
-    option("notifyEvents", "chat", L["Chat lines about sign-ups and changes"], L["A short line in the chat window."])
-    option("notifyEvents", "sound", L["Sound for sign-ups and changes"], L["Plays the whisper sound of the client."], { keywords = "sound ton audio" })
-    option("notifyEvents", "combat", L["Pop-ups during combat (otherwise shown afterwards)"], L["Off: pop-ups wait until combat has ended."])
+    option("notifyEvents", "combat", L["Reminders during combat (otherwise shown afterwards)"],
+        L["Off: the reminder waits until combat has ended."])
     option("notifyEvents", "counters", L["Counter at the bulletin board"],
         L["New events and open actions such as sign-ups to confirm. Each event counts once."])
     UI.defaults.counters = true

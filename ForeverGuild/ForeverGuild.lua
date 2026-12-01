@@ -5,7 +5,7 @@ local bankScan, startBankScan, scanVisibleBank, requestBankSnapshot
 local lastBankRequest, lastBankReply = -60, -60
 local showOrderMenu, showOrderDialog, orderMenu, orderDialog, orderChannel
 local orderNotice, updateOrderNotice
-local addonVersion = "0.9.70"
+local addonVersion = "0.9.71"
 local settingsWindow, minimapIcon, guildShortcut
 local updateGuildShortcut
 local prefix, rolePrefix = "ForeverGuild1", "ForeverGuildRole"
@@ -4544,7 +4544,7 @@ function addon.marketContext()
             -- Further ForeverGuild windows that are hidden during the tour.
             otherWindows = function()
                 return { orderDialog, window and window.boardCatalog, _G.ForeverGuildEventWizard, _G.ForeverGuildEventSignup,
-                    _G.ForeverGuildEventConfirm, _G.ForeverGuildEventMessage, _G.ForeverGuildEventNotice, exportFrame,
+                    _G.ForeverGuildEventConfirm, _G.ForeverGuildEventMessage, _G.ForeverGuildEventReminder, exportFrame,
                     _G.ForeverGuildMarketPrompt, _G.ForeverGuildLegacyOrders, orderMenu }
             end }
     end
