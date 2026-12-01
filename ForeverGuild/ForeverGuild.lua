@@ -5,7 +5,7 @@ local bankScan, startBankScan, scanVisibleBank, requestBankSnapshot
 local lastBankRequest, lastBankReply = -60, -60
 local showOrderMenu, showOrderDialog, orderMenu, orderDialog, orderChannel
 local orderNotice, updateOrderNotice
-local addonVersion = "0.9.67"
+local addonVersion = "0.9.68"
 local settingsWindow, minimapIcon, guildShortcut
 local updateGuildShortcut
 local prefix, rolePrefix = "ForeverGuild1", "ForeverGuildRole"
@@ -18,7 +18,7 @@ local trade = C_TradeSkillUI
 local chat = C_ChatInfo
 local de = GetLocale() == "deDE"
 local L = addon.L
-local guildKey, database, player, playerGivenName, registered
+local guildKey, database, player, registered
 local pending, response, scanPending = {}, false, false
 local queue, sending, sequence = {}, false, 0
 local lastRequest, lastPublish, lastGuildQuery = -60, -60, -300
@@ -85,24 +85,26 @@ local function fullName(name, realm)
     realm = suffix or realm
     if not realm or not realm:find("[^%s%-]") then realm = GetNormalizedRealmName() end
     local normalizedRealm = realm:gsub("[%s%-]", "")
-    local givenName = character:match("^%S+")
-    -- Forever may report a surname in the roster and addon messages only.
-    if player and givenName and utf8Lower(givenName) == playerGivenName then
+    local key = character .. "-" .. normalizedRealm
+    -- Forever reports the own character as "Sonarok-Nimrison" (UnitFullName) and as
+    -- "Sonarok Nimrison-" (roster, addon messages). Same given name alone is not enough:
+    -- surnames must match whenever both spellings carry one (Events.lua parser).
+    if player and addon.events.compatible(key, player) then
         return player
     end
-    return character .. "-" .. normalizedRealm
+    return key
 end
 
+-- Roster key of a character in any spelling ("Sonarok-Nimrison", "Sonarok Nimrison-",
+-- "Sonarok Nimrison"). Only a unique roster entry is returned; two candidates (for example
+-- the same given name with different surnames) are never merged.
 local function roleMemberKey(name)
     local key = fullName(name)
     if key == player or roster[key] then return key end
-    local first, surname, realm = key:match("^([^%s%-]+)([^%-]*)%-(.+)$")
-    if not first then return key end
+    if not addon.events.parseName(key) then return key end
     local match
     for candidate in pairs(roster) do
-        local other, otherSurname, candidateRealm = candidate:match("^([^%s%-]+)([^%-]*)%-(.+)$")
-        if other and utf8Lower(other) == utf8Lower(first) and utf8Lower(candidateRealm) == utf8Lower(realm)
-            and (surname == "" or otherSurname == "" or utf8Lower(surname) == utf8Lower(otherSurname)) then
+        if addon.events.compatible(key, candidate) then
             if match then return key end
             match = candidate
         end
@@ -3277,6 +3279,37 @@ local function acceptOrder(origin, message, address)
     return token
 end
 
+-- Event packets that could not be assigned to a guild member yet (roster not loaded or
+-- not complete). Bounded (100 packets, 10 minutes) and checked again after roster updates.
+addon.eventRetry = { list = {} }
+function addon.eventRetry.keep(sender, message, reason)
+    local kept, now = addon.eventRetry.list, orderClock()
+    -- A packet checked again keeps its first arrival time, so it expires after 10 minutes.
+    local first = addon.eventRetry.current or now
+    for index = #kept, 1, -1 do if kept[index].at < now - 600 then table.remove(kept, index) end end
+    for _, item in ipairs(kept) do if item.sender == sender and item.message == message then return end end
+    if #kept >= 100 then table.remove(kept, 1) end
+    kept[#kept + 1] = { sender = sender, message = message, at = first }
+    if not addon.eventRetry.current then
+        addon.events.log({ t = now, d = "Q", k = message:sub(1, 2), n = #message, p = sender,
+            m = reason .. ": kept, checked again after the next roster update" })
+    end
+end
+function addon.eventRetry.replay()
+    local waiting = addon.eventRetry.list
+    if #waiting == 0 then return end
+    addon.eventRetry.list = {}
+    addon.events.log({ t = orderClock(), d = "Q", m = ("roster updated: %d kept event packets checked again"):format(#waiting) })
+    for _, item in ipairs(waiting) do
+        if item.at >= orderClock() - 600 then
+            addon.eventRetry.current = item.at
+            local ok, err = pcall(addon.eventRetry.receive, item.sender, item.message)
+            addon.eventRetry.current = nil
+            if not ok then diagnose("ERROR", "eventRetry", err) end
+        end
+    end
+end
+
 -- Member names in event packets in this client's spelling (roster key, own name for the
 -- own character); the same character may be reported with or without surname.
 function addon.eventMemberKey(name)
@@ -3294,7 +3327,12 @@ local function receiveOrderMessage(sender, message)
         updateRoster()
         key = roleMemberKey(sender)
     end
-    if not roster[key] then return end
+    if not roster[key] then
+        -- Event data from a member the roster does not know yet: checked again after the
+        -- next roster update instead of being lost.
+        if not destination and message:sub(1, 1) == "E" then addon.eventRetry.keep(sender, message, "sender not in roster yet") end
+        return
+    end
     local boardPacket = payload or message
     local fromMaster = roster[key].rankIndex == 0
     if not destination and boardPacket:sub(1, 4) == "P:V:" then
@@ -3344,7 +3382,10 @@ local function receiveOrderMessage(sender, message)
             canPost = function(who) return addon.boardCan("group", addon.eventMemberKey(who)) and true or false end,
             canon = addon.eventMemberKey,
             isMember = function(who) return roster[addon.eventMemberKey(who)] ~= nil or addon.eventMemberKey(who) == player end })
-        if changed then addon.eventsUI.received(ectx, notes) end
+        if changed then addon.eventsUI.received(ectx, notes)
+        elseif addon.events.lastReject == "organizer not in guild" then
+            addon.eventRetry.keep(sender, boardPacket, "organizer not in roster yet")
+        end
         return
     end
     if boardPacket:sub(1, 2) == "M:" then
@@ -3444,6 +3485,8 @@ local function receiveOrderMessage(sender, message)
         broadcastOrder("K:" .. token .. ":" .. key)
     end
 end
+
+addon.eventRetry.receive = receiveOrderMessage
 
 showOrderDialog = function(recipe, owner, professionID, boardOnly)
     if uiInCombat() then return end
@@ -4686,8 +4729,14 @@ local function initializePlayer()
     ForeverGuildDiscoveredRecipes = ForeverGuildDiscoveredRecipes or {}
     ForeverGuildEventSync = type(ForeverGuildEventSync) == "table" and ForeverGuildEventSync or {}
     addon.events.attach(ForeverGuildEventSync)
+    -- Realm of this client for the name parser ("" on WoW Forever: no realm names there).
+    addon.events.localRealm = (GetNormalizedRealmName and GetNormalizedRealmName()) or ""
+    addon.events.lower = utf8Lower
+    addon.events.resolve = function(name)
+        local key = roleMemberKey(name)
+        if key == player or roster[key] then return key end
+    end
     player = fullName(UnitFullName("player"))
-    playerGivenName = utf8Lower(player:match("^[^%s%-]+"))
     registered = registerMessagePrefix(prefix)
     roleChannel = registerMessagePrefix(rolePrefix)
     orderChannel = orderBook and registerMessagePrefix(orderBook.prefix)
@@ -4899,6 +4948,7 @@ local function onEvent(_, event, ...)
     elseif event == "GUILD_ROSTER_UPDATE" then
         updateRoster()
         dispatchOrders()
+        if next(roster) then addon.eventRetry.replay() end
         refresh()
     elseif event == "ADDON_ACTION_BLOCKED" or event == "ADDON_ACTION_FORBIDDEN" then
         local addonName, blockedAction = ...

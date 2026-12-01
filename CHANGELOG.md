@@ -1,3 +1,11 @@
+# ForeverGuild v0.9.68
+
+- Fixed: events still did not reach other members on WoW Forever (diagnostics of Sonarok and Gruffi: every event packet rejected with "organizer not in guild"). Forever has no realm names, and UnitFullName returns the surname where other clients return the realm, so the own name is "Sonarok-Nimrison" while addon messages and the guild roster say "Sonarok Nimrison-". The surname was taken for a realm, so the organizer was not found in the roster.
+- One shared character identification for events and the roster: given name, surname and realm are parsed with the client's real realm (empty on Forever: the part after the hyphen is the surname). Two known surnames must match; a spelling without surname is only assigned when the guild roster has exactly one matching member. Characters with the same given name but different surnames are never merged; case and umlauts are handled. GUIDs are not used because the guild roster API does not provide them reliably on this client.
+- The own character is no longer recognized by the given name alone.
+- "Organizer not in guild" is still checked, now also for packets sent by the organizer himself. Event packets from members the roster does not know yet are kept (at most 100, 10 minutes) and checked again after the next roster update.
+- Existing events reach all members again through the normal sync (login, guild sync, sync button); nothing has to be recreated.
+
 # ForeverGuild v0.9.67
 
 - Fixed: events of organizers whose character name has a surname on WoW Forever (for example "Sonarok Nimrison") did not reach other guild members. Addon messages report the sender with surname, the event packets carry the organizer's own name without it, and the receiver compared both literally and silently discarded header and title. Even a stored event would not have been shown, because the organizer was looked up in the roster the same way. Characters are now identified by given name and realm (surname ignored) for organizers, co-organizers, sign-ups and decisions; names are stored in each client's own spelling.

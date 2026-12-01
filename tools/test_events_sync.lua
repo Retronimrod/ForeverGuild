@@ -392,5 +392,85 @@ check("16 realm spelling normalized", son.E.same("Sonarok-Forever Realm", "Sonar
 check("16 different characters differ", son.E.same("Sonarok-Forever", "Sonja-Forever"), false)
 check("16 other realm differs", son.E.same("Sonarok-Forever", "Sonarok-Andere"), false)
 
+-- 17. WoW Forever spellings (diagnostics of 0.9.67, guild "Evoke", realm empty): ------------------------
+--   UnitFullName -> "Sonarok-Nimrison", addon messages -> "Sonarok Nimrison-", roster "Sonarok Nimrison-".
+-- Membership is checked against the roster exactly like ForeverGuild.lua does (unique entry).
+newWorld()
+local forever = {}
+local function foreverClient(own, roster, locale)
+    local c = client(own, roster, locale)
+    c.E.localRealm = ""
+    forever[#forever + 1] = c
+    return c
+end
+son = foreverClient("Sonarok-Nimrison", "Sonarok Nimrison-", "deDE")
+gru = foreverClient("Gruffi-Og", "Gruffi Og-", "enUS")
+-- Another member with the same given name: must never be merged with Sonarok.
+local twin = foreverClient("Sonarok-Andersson", "Sonarok Andersson-", "deDE")
+twin.online = false
+local function rosterKey(c, name)
+    local match
+    for _, other in ipairs(world.list) do
+        local key = other == c and c.name or other.shown
+        if c.E.compatible(name, key) then
+            if match and match ~= key then return nil end
+            match = key
+        end
+    end
+    return match
+end
+for _, c in ipairs(forever) do c.E.resolve = function(name) return rosterKey(c, name) end end
+local baseCtx = ctxFor
+ctxFor = function(c)
+    local ctx = baseCtx(c)
+    ctx.isMember = function(name) return rosterKey(c, name) ~= nil end
+    ctx.canon = function(name) return rosterKey(c, name) or name end
+    return ctx
+end
+check("17 own spelling = message spelling", son.E.same("Sonarok-Nimrison", "Sonarok Nimrison-"), true)
+check("17 roster spelling without hyphen", son.E.same("Sonarok Nimrison", "Sonarok-Nimrison"), true)
+check("17 surname is not taken for a realm", son.E.parseName("Gruffi-Og").surname, "Og")
+check("17 same given name, other surname: different characters", son.E.same("Sonarok-Nimrison", "Sonarok Andersson-"), false)
+check("17 ambiguous given name alone is not resolved", rosterKey(gru, "Sonarok"), nil)
+check("17 case does not matter", son.E.same("sonarok nimrison-", "Sonarok-Nimrison"), true)
+check("17 umlauts kept", son.E.parseName("Bärbel Öhler-").surname, "Öhler")
+local fev, fid = create(son, rep())
+run(6)
+local fcopy = stored(gru, fid)
+check("17 Gruffi (enUS) receives Sonarok's event", fcopy ~= nil and not fcopy.stub, true)
+check("17 nothing rejected as 'organizer not in guild'", (function()
+    for _, entry in ipairs(gru.E.persist.log) do if entry.d == "X" and (entry.m or ""):find("not in guild", 1, true) then return false end end
+    return true
+end)(), true)
+check("17 organizer recognized as sender (not relayed)", fcopy and fcopy.via, nil)
+with(gru, function()
+    local s = gru.E.signUp(fcopy, gru.name, { state = "in" }, now)
+    sender(gru)(gru.E.signupPacket(fcopy, s))
+end)
+deliver()
+check("17 sign-up stored under Gruffi's roster name", fev.signups[gru.shown] ~= nil, true)
+with(son, function()
+    for _, change in ipairs(son.E.reconcile(fev, now)) do sender(son)(son.E.decisionPacket(fev, change.name, change.decision)) end
+end)
+deliver()
+check("17 Gruffi sees his confirmation", fcopy.decisions[gru.name] ~= nil and has(gru.notes, "confirmed"), true)
+-- The other Sonarok cannot change Sonarok Nimrison's event.
+twin.online = true
+local forgedTwin = son.E.packets(fev)[1]:gsub("~open~", "~cancelled~"):gsub("^(EH~[^~]+~[^~]+~)(%d+)", function(p) return p .. "7" end)
+with(gru, function() gru.E.receive(G, twin.shown, forgedTwin, ctxFor(gru)) end)
+check("17 namesake with another surname cannot edit", fcopy.status, "open")
+-- A stranger who is not in the guild roster is still refused.
+with(gru, function()
+    local strange = son.E.packets(fev)[1]:gsub("^EH~Sonarok%-Nimrison~", "EH~Fremder-Irgendwer~")
+    gru.E.receive(G, "Fremder Irgendwer-", strange, ctxFor(gru))
+end)
+check("17 organizer outside the guild still refused", gru.E.lastReject, "organizer not in guild")
+-- Existing events after the update: a later login gets everything again.
+local late = foreverClient("Bob-Bauer", "Bob Bauer-", "enUS")
+late.E.resolve = function(name) return rosterKey(late, name) end
+with(late, late.E.requestSync, G, late.name, now, false)
+run(45)
+check("17 existing events reach a client again after the update", stored(late, fid) ~= nil and not stored(late, fid).stub, true)
+
 print(fails == 0 and "\nALL OK" or ("\n%d FAILED"):format(fails))
 os.exit(fails == 0 and 0 or 1)

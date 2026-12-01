@@ -169,24 +169,82 @@ function events.active(ev, now)
     return true
 end
 
--- Identity: WoW Forever reports a surname in the guild roster and in addon messages
--- ("Sonarok Nimrison-Realm"), while the character itself only knows "Sonarok-Realm".
--- Character names are unique per realm, so the given name and the realm identify a
--- character; the surname is ignored. Never compare member names with == directly.
+-- Identity ----------------------------------------------------------------------------------------------
+-- WoW Forever spells the same character in several ways (diagnostics of 0.9.67):
+--   UnitFullName("player")  -> "Sonarok", "Nimrison"  => own key "Sonarok-Nimrison"
+--   CHAT_MSG_ADDON sender   -> "Sonarok Nimrison-"     (given name, surname, empty realm)
+--   guild roster            -> "Sonarok Nimrison"
+-- Forever has no realm names (GetNormalizedRealmName() is empty, the guild identity is
+-- ":Evoke"), so the part after the hyphen is the surname there, never a realm. On clients
+-- with real realm names that part stays the realm. events.localRealm is set by
+-- ForeverGuild.lua at login (nil = unknown: the part after the hyphen is a realm).
+events.localRealm = nil
+events.lower = string.lower
+-- Optional resolver (ForeverGuild.lua): maps a spelling to the unique guild roster key, or nil.
+events.resolve = nil
+
+local function trim(value) return (value:gsub("^%s+", ""):gsub("%s+$", "")) end
+
+-- Returns { given, surname, realm } (realm "" = own realm) or nil.
+function events.parseName(name)
+    if type(name) ~= "string" then return nil end
+    name = trim(name)
+    if name == "" then return nil end
+    local base, suffix = name:match("^([^%-]*)%-(.*)$")
+    if not base then base, suffix = name, "" end
+    base = trim(base)
+    local given, surname = base:match("^(%S+)%s+(.-)$")
+    if not given then given, surname = base, "" end
+    if given == "" or given:find("%s") then return nil end
+    surname = trim(surname or ""):gsub("%s+", " ")
+    suffix = suffix:gsub("[%s%-]", "")
+    local realm = suffix
+    local lower = events.lower
+    local localRealm = events.localRealm
+    if suffix ~= "" and surname == "" and localRealm == "" then
+        -- No realms on this client (WoW Forever): "Sonarok-Nimrison" is given name + surname.
+        surname, realm = suffix, ""
+    elseif realm ~= "" and localRealm and localRealm ~= "" and lower(realm) == lower((localRealm:gsub("[%s%-]", ""))) then
+        realm = ""
+    end
+    return { given = given, surname = surname, realm = realm }
+end
+
 local function identity(name)
-    if type(name) ~= "string" or name == "" then return nil end
-    local given, realm = name:match("^([^%s%-]+)[^%-]*%-(.+)$")
-    if not given then given, realm = name:match("^([^%s%-]+)"), "" end
-    if not given then return nil end
-    return given:lower() .. "-" .. (realm:gsub("[%s%-]", "")):lower()
+    local parsed = events.parseName(name)
+    if not parsed then return nil end
+    local lower = events.lower
+    return lower(parsed.given) .. "|" .. lower(parsed.surname) .. "|" .. lower(parsed.realm)
 end
 events.identity = identity
 
+-- Given name and realm equal, surnames equal or one of them unknown (no roster needed).
+function events.compatible(a, b)
+    if a == nil or b == nil then return false end
+    if a == b then return true end
+    local p, q = events.parseName(a), events.parseName(b)
+    if not p or not q then return false end
+    local lower = events.lower
+    if lower(p.given) ~= lower(q.given) or lower(p.realm) ~= lower(q.realm) then return false end
+    return p.surname == "" or q.surname == "" or lower(p.surname) == lower(q.surname)
+end
+
+-- Same character? Given name and realm must match. Two known surnames must match as well;
+-- if one spelling has no surname, the guild roster has to resolve both to the same unique
+-- member (without a roster the given name decides, it is unique per realm in WoW).
 function events.same(a, b)
     if a == nil or b == nil then return false end
     if a == b then return true end
-    local key = identity(a)
-    return key ~= nil and key == identity(b)
+    local p, q = events.parseName(a), events.parseName(b)
+    if not p or not q then return false end
+    local lower = events.lower
+    if lower(p.given) ~= lower(q.given) or lower(p.realm) ~= lower(q.realm) then return false end
+    if p.surname ~= "" and q.surname ~= "" then return lower(p.surname) == lower(q.surname) end
+    if events.resolve then
+        local x, y = events.resolve(a), events.resolve(b)
+        return x ~= nil and x == y
+    end
+    return true
 end
 
 function events.mayManage(ev, name)
@@ -964,7 +1022,7 @@ function receivePacket(guild, sender, packet, ctx)
                 return duplicate()
             end
         end
-        if not authorized and ctx.isMember and not ctx.isMember(owner) then return reject("organizer not in guild") end
+        if ctx.isMember and not ctx.isMember(owner) then return reject("organizer not in guild") end
         local cat, mode, status = f[5], f[6], f[7]
         if not events.byCategory[cat] then return reject("unknown category " .. tostring(cat)) end
         if (mode ~= "now" and mode ~= "plan") or not validStatus[status] then return reject("mode/status") end
@@ -1036,7 +1094,7 @@ function receivePacket(guild, sender, packet, ctx)
     markHeard(id, now, nil, kind)
     if not ev then
         if own then return reject("own event unknown here") end
-        if not fromOwner and ctx.isMember and not ctx.isMember(owner) then return reject("organizer not in guild") end
+        if ctx.isMember and not ctx.isMember(owner) then return reject("organizer not in guild") end
         -- A part before its header (direct or relayed): keep it so the header can complete the event.
         ev = { owner = owner, token = token, rev = 0, signups = {}, decisions = {}, stub = true, received = now }
         store.events[id] = ev

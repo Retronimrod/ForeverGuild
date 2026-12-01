@@ -1,4 +1,4 @@
-ForeverGuild 0.9.67 · WoW Forever 1.60.1
+ForeverGuild 0.9.68 · WoW Forever 1.60.1
 
 Installation
 1. Den Ordner ForeverGuild aus der ZIP nach Interface/AddOns kopieren.
@@ -274,6 +274,14 @@ seltener nach (bis alle 10 Minuten), und „Spieler nicht online“-Meldungen
 dafür werden ausgeblendet. Lange stumme Partnerschaften gelten als inaktiv.
 Alle Gildenmitglieder sehen die Partnergilden. Bei einem anderen Realm
 weist das Fenster darauf hin, dass dies nur bei verbundenen Realms klappt.
+
+Neu in 0.9.68
+Events kommen auf WoW Forever jetzt bei allen Gildenmitgliedern an:
+Charaktere mit Nachnamen werden eindeutig erkannt (Vorname, Nachname,
+Realm), auch wenn der Client sie unterschiedlich schreibt. Zwei
+Charaktere mit gleichem Vornamen werden nie verwechselt. Bestehende
+Events werden beim Einloggen oder über „Events synchronisieren“
+erneut übertragen.
 
 Neu in 0.9.67
 Events von Organisatoren mit Nachnamen (z. B. „Sonarok Nimrison“)
