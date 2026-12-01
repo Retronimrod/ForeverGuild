@@ -36,6 +36,9 @@ read_globals = {
     "C_Club", "UnitGUID",
     -- Clickable "addon:" chat links (EventRegistry "SetItemRef", as used by ForeverAuras on Forever).
     "EventRegistry",
+    -- Member context menu 0.9.70 (all guarded, disabled with a hint when missing).
+    "C_FriendList", "UnitInParty", "UnitInRaid", "IsInGroup", "UnitIsGroupLeader", "UnitIsGroupAssistant",
+    "InspectUnit", "CanInspect", "ChatFrame_OpenChat",
     -- Guild bank 0.9.66 display (guarded).
     "BreakUpLargeNumbers", "IsModifiedClick", "MenuUtil", "SendChatMessage", "hooksecurefunc", "tinsert",
 }

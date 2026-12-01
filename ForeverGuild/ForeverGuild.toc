@@ -1,7 +1,7 @@
 ## Interface: 16001
 ## Title: ForeverGuild
 ## Notes: Berufe und Rezepte in der Gilde
-## Version: 0.9.69
+## Version: 0.9.70
 ## SavedVariables: ForeverGuildIdentity, ForeverGuildDB, ForeverGuildLog, ForeverGuildRoles, ForeverGuildRoleRecords, ForeverGuildSettings, ForeverGuildDiscoveredRecipes, ForeverGuildBoardNotes, ForeverGuildItemCache, ForeverGuildBoardRights, ForeverGuildPartners, ForeverGuildEvents
 ## SavedVariablesPerCharacter: ForeverGuildCharacter, ForeverGuildBackgroundScan, ForeverGuildDiagnostics, ForeverGuildOwnRoles, ForeverGuildSetupShown, ForeverGuildOrders, ForeverGuildOrderSequence, ForeverGuildOrderRelays, ForeverGuildBankCache, ForeverGuildBankGold, ForeverGuildBoard, ForeverGuildMarket, ForeverGuildEventSync
 Locale.lua
@@ -24,6 +24,7 @@ GuildBank.lua
 BankData.lua
 BankUI.lua
 MarketUI.lua
+Notices.lua
 Settings.lua
 Tour.lua
 ForeverGuild.lua

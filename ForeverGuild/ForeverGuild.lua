@@ -5,7 +5,7 @@ local bankScan, startBankScan, scanVisibleBank, requestBankSnapshot
 local lastBankRequest, lastBankReply = -60, -60
 local showOrderMenu, showOrderDialog, orderMenu, orderDialog, orderChannel
 local orderNotice, updateOrderNotice
-local addonVersion = "0.9.69"
+local addonVersion = "0.9.70"
 local settingsWindow, minimapIcon, guildShortcut
 local updateGuildShortcut
 local prefix, rolePrefix = "ForeverGuild1", "ForeverGuildRole"
@@ -584,7 +584,7 @@ local function updateRoster()
     if not database or not GetNumGuildMembers or not GetGuildRosterInfo then return end
     local current, rows = {}, {}
     for index = 1, GetNumGuildMembers() do
-        local name, rank, rankIndex, level, class, zone, _, _, online, _, classFile, _, _, _, _, _, guid = GetGuildRosterInfo(index)
+        local name, rank, rankIndex, level, class, zone, note, _, online, _, classFile, _, _, _, _, _, guid = GetGuildRosterInfo(index)
         if type(name) == "string" then
             local key = fullName(name)
             rows[#rows + 1] = { name = name, guid = guid, key = key, rankIndex = rankIndex, online = online }
@@ -599,7 +599,8 @@ local function updateRoster()
                     end
                 end
                 current[key] = { class = classFile, className = class, displayName = displayName, online = online,
-                    rank = rank, rankIndex = rankIndex, level = level, zone = zone, offline = offline, target = name }
+                    rank = rank, rankIndex = rankIndex, level = level, zone = zone, offline = offline, target = name,
+                    note = type(note) == "string" and note or nil }
             end
         end
     end
@@ -889,7 +890,8 @@ local function list(parent, left, top, right, bottom, width, rowHeight, tooltip)
                 row:RegisterForClicks("LeftButtonUp", "RightButtonUp")
                 row:SetScript("OnClick", function(self, mouseButton)
                     if mouseButton == "RightButton" then
-                        if self.entry.recipe and self.entry.crafter then showOrderMenu(self) end
+                        if self.entry.menu then self.entry.menu(self)
+                        elseif self.entry.recipe and self.entry.crafter then showOrderMenu(self) end
                     else
                         if orderMenu then orderMenu:Hide() end
                         if self.entry.action then self.entry.action() end
@@ -900,6 +902,10 @@ local function list(parent, left, top, right, bottom, width, rowHeight, tooltip)
                     row:SetScript("OnLeave", function()
                         GameTooltip:Hide()
                     end)
+                else
+                    -- Rows may bring their own tooltip (e.g. the guild roster: full texts).
+                    row:SetScript("OnEnter", function(self) if self.entry and self.entry.tooltip then self.entry.tooltip(self) end end)
+                    row:SetScript("OnLeave", function() GameTooltip:Hide() end)
                 end
                 rows[index] = row
             end
@@ -1377,28 +1383,49 @@ local function refreshRosterView()
     local query = utf8Lower(window.rosterSearch:GetText())
     local members, rows, pinned, selection = {}, {}, {}, nil
     local onlineOnly = window.onlineOnly:GetChecked()
+    -- Guild note and current zone: Blizzard member data (C_Club, by GUID) first, the
+    -- guild roster as fallback. Offline members never show a former zone.
+    local function extra(name, member)
+        local ident = addon.identity
+        local guid = ident.guidOfRosterKey(name) or (name == player and ident.selfGUID) or nil
+        local data = guid and ident.members[guid]
+        local note = (data and data.memberNote) or member.note or ""
+        local online = member.online or name == player
+        local zone = online and ((data and data.zone) or member.zone) or nil
+        return note, (zone ~= "" and zone or nil), online
+    end
     for name, member in pairs(roster) do
         local mask = memberMask(name)
-        local searchable = table.concat({member.displayName, member.rank or "", member.className or "", roleText(mask), specName(member.class, ownSpec(name)) or ""}, " ")
+        local note, zone = extra(name, member)
+        local searchable = table.concat({member.displayName, member.rank or "", member.className or "", roleText(mask),
+            specName(member.class, ownSpec(name)) or "", note, zone or ""}, " ")
         if name == player or ((not onlineOnly or member.online) and utf8Lower(searchable):find(query, 1, true)) then
-            members[#members + 1] = { name = name, member = member, roles = mask }
+            members[#members + 1] = { name = name, member = member, roles = mask, note = note, zone = zone }
         end
     end
     local sortKey = window.rosterSort
+    local function sortValue(entry)
+        local member = entry.member
+        if sortKey == "level" then return member.level or 0 end
+        if sortKey == "rankIndex" then return member.rankIndex or 99 end
+        if sortKey == "online" then return (member.online or entry.name == player) and 1 or 0 end
+        if sortKey == "sync" then return database and database[entry.name] and 1 or 0 end
+        if sortKey == "roles" then return utf8Lower(roleText(entry.roles)) end
+        if sortKey == "spec" then return utf8Lower(specName(member.class, ownSpec(entry.name)) or "~") end
+        if sortKey == "note" then return utf8Lower(entry.note ~= "" and entry.note or "~") end
+        if sortKey == "zone" then return utf8Lower(entry.zone or "~") end
+        return utf8Lower(tostring(member[sortKey] or "~"))
+    end
     table.sort(members, function(a, b)
         if a.name == player then return b.name ~= player end
         if b.name == player then return false end
-        local av = a.member[sortKey]
-        local bv = b.member[sortKey]
-        if sortKey == "spec" then
-            av = specName(a.member.class, ownSpec(a.name))
-            bv = specName(b.member.class, ownSpec(b.name))
+        local av, bv = sortValue(a), sortValue(b)
+        if av == bv then
+            -- Ties: online members first, then by name.
+            local ao, bo = a.member.online and 1 or 0, b.member.online and 1 or 0
+            if ao ~= bo then return ao > bo end
+            return a.name < b.name
         end
-        if sortKey == "level" then av, bv = av or 0, bv or 0
-        elseif sortKey == "rankIndex" then av, bv = av or 99, bv or 99
-        elseif sortKey == "online" then av, bv = av and 1 or 0, bv and 1 or 0
-        else av, bv = av or "", bv or "" end
-        if av == bv then return a.name < b.name end
         if window.rosterReverse then return av > bv end
         return av < bv
     end)
@@ -1411,26 +1438,53 @@ local function refreshRosterView()
         local name, member = entry.name, entry.member
         local online = member.online or name == player
         local destination = name == player and pinned or rows
+        local status = online and L["Online"] or L["Offline"]
+        if addon.isOlderVersion(addon.memberVersions[name]) then status = status .. " · v" .. addon.memberVersions[name] end
         local values = { tostring(member.level or "–"), member.className or "–", member.rank or "–",
-            roleText(entry.roles), specName(member.class, ownSpec(name)) or "–", online and "Online" or "Offline" }
-        if addon.isOlderVersion(addon.memberVersions[name]) then values[6] = values[6] .. " · v" .. addon.memberVersions[name] end
+            roleText(entry.roles), specName(member.class, ownSpec(name)) or "–",
+            entry.note ~= "" and entry.note or "–", entry.zone or "–", status }
         local columns = {}
         for index, value in ipairs(values) do
             local field = window.rosterColumns[index == 1 and 1 or index + 1]
             columns[index] = { field.x, field.width - 5, value }
         end
+        local classColor = RAID_CLASS_COLORS and RAID_CLASS_COLORS[member.class]
+        local synced = database and database[name] ~= nil
         destination[#destination + 1] = {
             text = member.displayName, selected = name == rosterSelected,
-            color = online and (RAID_CLASS_COLORS and RAID_CLASS_COLORS[member.class] or gold) or muted,
-            synced = database and database[name] ~= nil,
+            color = online and (classColor or gold) or muted,
+            synced = synced,
             labelOffset = window.rosterColumns[2].x,
             labelWidth = window.rosterColumns[2].width - 8,
-            checkOffset = window.rosterColumns[8].x + window.rosterColumns[8].width / 2 - 4,
+            checkOffset = window.rosterColumns[10].x + window.rosterColumns[10].width / 2 - 4,
             columns = columns,
             action = function()
                 if rosterSelected ~= name then window.rosterDetailScroll:SetVerticalScroll(0) end
                 rosterSelected = name
                 refresh()
+            end,
+            menu = function(row) addon.memberMenu(name, row) end,
+            -- Full texts of shortened columns.
+            tooltip = function(row)
+                GameTooltip:SetOwner(row, "ANCHOR_RIGHT")
+                GameTooltip:SetText(member.displayName, classColor and classColor.r or 1, classColor and classColor.g or .82,
+                    classColor and classColor.b or .24)
+                GameTooltip:AddLine(("%s %s · %s"):format(L["Level"], tostring(member.level or "–"), member.className or "–"), 1, 1, 1)
+                GameTooltip:AddDoubleLine(L["Guild rank"], member.rank or "–", 1, .82, .24, 1, 1, 1)
+                GameTooltip:AddDoubleLine(L["Roles"], roleText(entry.roles), 1, .82, .24, 1, 1, 1)
+                GameTooltip:AddDoubleLine(L["Specialization"], specName(member.class, ownSpec(name)) or "–", 1, .82, .24, 1, 1, 1)
+                GameTooltip:AddDoubleLine(L["Location#roster"], entry.zone or (online and "–" or L["Offline"]), 1, .82, .24, 1, 1, 1)
+                GameTooltip:AddDoubleLine("Status", online and L["Online"]
+                    or (member.offline and (L["Last online: "] .. member.offline) or L["Offline"]), 1, .82, .24, 1, 1, 1)
+                GameTooltip:AddDoubleLine("Sync", synced and L["Profile received"] or L["No profile yet"], 1, .82, .24, 1, 1, 1)
+                if entry.note ~= "" then
+                    GameTooltip:AddLine(" ")
+                    GameTooltip:AddLine(L["Guild note"], 1, .82, .24)
+                    GameTooltip:AddLine(entry.note, 1, 1, 1, true)
+                end
+                GameTooltip:AddLine(" ")
+                GameTooltip:AddLine(L["Left click: profile · Right click: actions"], .7, .7, .7)
+                GameTooltip:Show()
             end,
         }
     end
@@ -1944,6 +1998,7 @@ local function sideTab(parent, index, icon, title, action, description)
     click:SetAllPoints()
     click:SetScript("OnClick", action)
     iconTooltip(click, title, description)
+    tab.click = click
     return tab
 end
 
@@ -2039,11 +2094,13 @@ local function buildRosterView()
     online:SetScript("OnClick", refresh)
     heading(members, L["Online only"], 412, -80)
     window.onlineOnly = online
+    -- { caption, base width, sort key, share of extra room, minimum width }
     local headers = {
-        { L["Level"], 37, "level", 0 }, { "Name", 99, "displayName", .27 },
-        { L["Class"], 65, "className", .14 }, { L["Guild rank"], 73, "rankIndex", .16 },
-        { L["Roles"], 56, nil, .15 }, { L["Specialization"], 91, "spec", .28 },
-        { "Status", 50, "online", 0 }, { "Sync", 41, nil, 0 },
+        { L["Level"], 37, "level", 0, 30 }, { "Name", 99, "displayName", .22, 70 },
+        { L["Class"], 65, "className", .10, 48 }, { L["Guild rank"], 73, "rankIndex", .12, 50 },
+        { L["Roles"], 56, "roles", .07, 40 }, { L["Specialization"], 80, "spec", .13, 48 },
+        { L["Guild note"], 90, "note", .18, 44 }, { L["Location#roster"], 85, "zone", .18, 44 },
+        { "Status", 52, "online", 0, 44 }, { "Sync", 36, "sync", 0, 32 },
     }
     window.rosterColumns = {}
     for index, header in ipairs(headers) do
@@ -2052,6 +2109,8 @@ local function buildRosterView()
         column:SetHeight(24)
         window.rosterColumns[index] = { control = column }
         local text = heading(column, label, 0, -5)
+        text:SetWordWrap(false)
+        window.rosterColumns[index].label = text
         if key then
             column:SetScript("OnClick", function()
                 window.rosterReverse = window.rosterSort == key and not window.rosterReverse
@@ -2062,15 +2121,27 @@ local function buildRosterView()
             column:SetScript("OnLeave", function() text:SetTextColor(1, .82, .24) end)
         end
     end
+    -- Widths follow the list: extra room goes to the text columns, a narrow window shrinks
+    -- them down to their minimum. Captions are cut to their column, so they never overlap.
     local function layoutColumns()
-        local extra = math.max(0, members:GetWidth() - 584)
+        local base, flexible = 0, 0
+        for _, header in ipairs(headers) do
+            base = base + header[2]
+            if header[4] > 0 then flexible = flexible + (header[2] - header[5]) end
+        end
+        local available = members:GetWidth() - 53
+        local extra = math.max(0, available - base)
+        local shrink = available < base and flexible > 0 and math.min(1, (base - available) / flexible) or 0
         local x = 7
         for index, header in ipairs(headers) do
             local field = window.rosterColumns[index]
-            field.x, field.width = x, header[2] + math.floor(extra * header[4])
+            local width = header[2] + math.floor(extra * header[4])
+            if shrink > 0 and header[4] > 0 then width = math.floor(header[2] - (header[2] - header[5]) * shrink) end
+            field.x, field.width = x, width
             field.control:ClearAllPoints()
             field.control:SetPoint("TOPLEFT", 10 + x, -105)
             field.control:SetWidth(field.width)
+            field.label:SetWidth(math.max(10, field.width - 4))
             x = x + field.width
         end
     end
@@ -2495,6 +2566,7 @@ local function showSettings(pageId)
         end
         local market = addon.marketContext()
         addon.marketUI.registerSettings(S, market)
+        addon.notices.registerSettings(S)
         addon.eventsUI.registerSettings(S, addon.eventContext())
         addon.bankUI.registerSettings(S, addon.bankContext())
         S.page("partners", "guild", "Partner guilds")
@@ -2713,6 +2785,13 @@ local function buildGuildAdmin()
         end
     end
 
+    -- Opens the guild management overview with a member selected (member context menu).
+    window.adminSelect = function(name)
+        selection = name
+        adminTab = 1
+        activeTab = "admin"
+        refresh()
+    end
     window.refreshAdmin = function()
         for index, selectTab in ipairs(tabs) do selectTab(index == adminTab) end
         members:SetShown(adminTab == 1)
@@ -3929,7 +4008,7 @@ local function buildHelp()
         "TabProfessions", "TabRoster", "TabAdministration",
         "TabOrders", "TabLog", "SettingsGear", addon.moduleIcons.bank,
     }
-    local advice = { L["The dialog lists the materials for the chosen number of crafts; enter how many you provide. Your order then appears under Crafting orders, My orders."], L["Use search and Online only to filter the roster. Select a member to see their professions and choose Show recipes to browse them."], L["Select a character on the left to edit member notes. Public and officer notes each have their own save button."], L["Cards marked with ! need your action. Hover an item or material to see its tooltip. A change you request stays pending until the requester’s client confirms it."], L["After a failed sync, export the diagnostics and share the log with a description of the problem."], L["Under Guild bank, you can separately configure automatic requests and sharing."], L["The saved snapshot is available with the vault closed. Automatic sync uses the WoW guild channel. Both options are under Settings, then Guild bank."] }
+    local advice = { L["The dialog lists the materials for the chosen number of crafts; enter how many you provide. Your order then appears under Crafting orders, My orders."], L["Use search and Online only to filter the roster; the search also covers guild notes, locations, roles and specializations. Click a column header to sort. Select a member to see their professions; right-click a member for whisper, invite, profile, professions, crafting order and more."], L["Select a character on the left to edit member notes. Public and officer notes each have their own save button."], L["Cards marked with ! need your action. Hover an item or material to see its tooltip. A change you request stays pending until the requester’s client confirms it."], L["After a failed sync, export the diagnostics and share the log with a description of the problem."], L["Under Guild bank, you can separately configure automatic requests and sharing."], L["The saved snapshot is available with the vault closed. Automatic sync uses the WoW guild channel. Both options are under Settings, then Guild bank."] }
     local icon = details:CreateTexture(nil, "ARTWORK")
     icon:SetSize(44, 44)
     icon:SetPoint("TOPLEFT", 18, -15)
@@ -4280,56 +4359,23 @@ local function createMinimapIcon()
     icon:SetShown(preference("minimap"))
 end
 
+-- Counters at the tabs and the minimap letter: one shared source (Notices.lua).
 updateOrderNotice = function()
-    if window and window.ordersTab then addon.marketUI.updateBadge(window, addon.marketContext()) end
-    if not orderNotice then return end
-    local total = orderBook.unread(guildKey) + addon.market.unread(guildKey)
-    orderNotice.counter:SetText(total > 99 and "99+" or tostring(total))
-    orderNotice.counter:SetShown(total > 1)
-    orderNotice:SetShown(total > 0)
+    addon.notices.refresh()
 end
 
 local function createOrderNotice()
-    if not Minimap or not orderBook or orderNotice then return end
-    local icon = CreateFrame("Button", "ForeverGuildOrderNotification", Minimap, "BackdropTemplate")
-    orderNotice = icon
-    icon:SetSize(31, 31)
-    local native = _G.MiniMapMailFrame
-    if native then icon:SetPoint("TOP", native, "BOTTOM", 0, -4)
-    else icon:SetPoint("TOPRIGHT", Minimap, "TOPRIGHT", -1, -30) end
-    icon:SetFrameLevel(Minimap:GetFrameLevel() + 9)
-    icon:SetBackdrop({ bgFile = "Interface\\Buttons\\WHITE8X8",
-        edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border", edgeSize = 10 })
-    icon:SetBackdropColor(.10, .065, .03, 1)
-    icon:SetBackdropBorderColor(.87, .60, .25, 1)
-    local letter = icon:CreateTexture(nil, "ARTWORK")
-    letter:SetSize(24, 24)
-    letter:SetPoint("CENTER")
-    local mailIcon = _G.MiniMapMailIcon
-    local atlas = mailIcon and mailIcon.GetAtlas and mailIcon:GetAtlas()
-    if atlas then
-        letter:SetAtlas(atlas)
-    else
-        letter:SetTexture((mailIcon and mailIcon.GetTexture and mailIcon:GetTexture()) or "Interface\\Icons\\INV_Letter_15")
-    end
-    icon.counter = icon:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    icon.counter:SetPoint("BOTTOMRIGHT", 5, -2)
-    icon.counter:SetTextColor(1, .85, .43)
-    icon:SetHighlightTexture("Interface\\Minimap\\UI-Minimap-ZoomButton-Highlight", "ADD")
-    icon:SetScript("OnEnter", function(self)
-        GameTooltip:SetOwner(self, "ANCHOR_LEFT")
-        local total = orderBook.unread(guildKey) + addon.market.unread(guildKey)
-        GameTooltip:SetText(L["Order notifications"])
-        GameTooltip:AddLine((L["Unread: %d"]):format(total), 1, 1, 1)
-        GameTooltip:Show()
-    end)
-    icon:SetScript("OnLeave", function() GameTooltip:Hide() end)
-    icon:SetScript("OnClick", function()
-        if uiInCombat() then return end
-        if not window or not window:IsShown() then toggle() end
-        if window and window:IsShown() and window.openUnreadOrders then window.openUnreadOrders() end
-        GameTooltip:Hide()
-    end)
+    if not Minimap or orderNotice then return end
+    local host = addon.notices.host
+    host.guild = function() return guildKey end
+    host.window = function() return window end
+    host.inCombat = uiInCombat
+    host.openNotes = function() addon.marketUI.showNotes(addon.marketContext()) end
+    host.openSettings = function() showSettings("notifyGeneral") end
+    host.legacyUnread = function(guild) return orderBook and guild and (orderBook.unread(guild)) or 0 end
+    addon.notices.extra.orders = function() return addon.marketUI.actionKeys(addon.marketContext()) end
+    addon.notices.extra.board = function() return addon.eventsUI.badgeKeys(addon.eventContext()) end
+    orderNotice = addon.notices.createMinimap()
     updateOrderNotice()
 end
 
@@ -4341,6 +4387,7 @@ function addon.marketContext()
         return name and (roster[name] or roster[fullName(name)])
     end
     local ctx = {}
+    ctx.boardIcon = addon.moduleIcons and addon.moduleIcons.board
     ctx.player = function() return player end
     ctx.guild = function() return guildKey end
     ctx.clock = orderClock
@@ -4554,6 +4601,169 @@ function addon.bankContext()
     ctx.openSettings = function() if not uiInCombat() then showSettings("guildBankView") end end
     addon.bankCtx = ctx
     return ctx
+end
+
+-- Small window with the character name selected, so it can be copied with Ctrl+C.
+function addon.copyText(title, value)
+    if uiInCombat() then return end
+    local copy = addon.copyFrame
+    if not copy then
+        copy = CreateFrame("Frame", "ForeverGuildCopyName", UIParent, "BackdropTemplate")
+        addon.copyFrame = copy
+        copy:SetSize(320, 104)
+        copy:SetPoint("CENTER", 0, 120)
+        copy:SetFrameStrata("FULLSCREEN_DIALOG")
+        copy:SetToplevel(true)
+        copy:SetClampedToScreen(true)
+        copy:EnableMouse(true)
+        local base = copy:CreateTexture(nil, "BACKGROUND", nil, -8)
+        base:SetPoint("TOPLEFT", 5, -5)
+        base:SetPoint("BOTTOMRIGHT", -5, 5)
+        base:SetColorTexture(.075, .055, .04, 1)
+        copy:SetBackdrop({ edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border", edgeSize = 24,
+            insets = { left = 6, right = 6, top = 6, bottom = 6 } })
+        copy.title = copy:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+        copy.title:SetPoint("TOP", 0, -16)
+        copy.edit = CreateFrame("EditBox", nil, copy, "InputBoxTemplate")
+        copy.edit:SetSize(260, 22)
+        copy.edit:SetPoint("TOP", 0, -40)
+        copy.edit:SetAutoFocus(true)
+        copy.edit:SetScript("OnEscapePressed", function() copy:Hide() end)
+        copy.edit:SetScript("OnEnterPressed", function() copy:Hide() end)
+        copy.edit:SetScript("OnTextChanged", function(self, user) if user then self:SetText(copy.value or ""); self:HighlightText() end end)
+        copy.hint = copy:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+        copy.hint:SetPoint("TOP", copy.edit, "BOTTOM", 0, -8)
+        copy.hint:SetText(L["Press Ctrl+C to copy, Escape to close."])
+        table.insert(UISpecialFrames, "ForeverGuildCopyName")
+    end
+    copy.value = value
+    copy.title:SetText(title)
+    copy:Show()
+    copy.edit:SetText(value or "")
+    copy.edit:SetFocus()
+    copy.edit:HighlightText()
+end
+
+-- Right-click menu of a guild member (roster). Internal assignment by GUID (Identity.lua);
+-- the character name is only passed to game APIs that need it (whisper, invite, friends).
+-- Every action is a click of the player; nothing is sent or invited automatically.
+function addon.memberMenu(name, owner)
+    if uiInCombat() or not addon.eventsUI then return end
+    local member = roster[name]
+    if not member then return end
+    local own = name == player
+    local online = own or member.online == true
+    local target = member.target or member.displayName
+    local guid = addon.identity.guidOfRosterKey(name) or (own and addon.identity.selfGUID) or nil
+    local entries = {}
+    local function add(textValue, icon, func, disabled, tip)
+        entries[#entries + 1] = { text = textValue, icon = "Interface\\Icons\\" .. icon, func = func,
+            disabled = disabled and true or nil, tooltip = disabled and tip or nil }
+    end
+    local function divider() entries[#entries + 1] = { divider = true } end
+    local offlineTip = L["Only possible while the character is online."]
+    local missingTip = L["Not available in this client."]
+    -- General player actions.
+    if not own then
+        add(L["Whisper"], "INV_Letter_02", function() ChatFrame_SendTell(target) end,
+            not online or not ChatFrame_SendTell, not online and offlineTip or missingTip)
+        local friends = C_FriendList
+        local isFriend = false
+        if friends and friends.GetFriendInfo then
+            local ok, info = pcall(friends.GetFriendInfo, target)
+            isFriend = ok and info ~= nil
+        end
+        local canAdd = friends and friends.AddFriend
+        add(isFriend and L["Already on your friends list"] or L["Add friend"], "INV_Misc_GroupNeedMore",
+            function() friends.AddFriend(target) end, isFriend or not canAdd,
+            isFriend and L["This character is already on your friends list."] or missingTip)
+        local invite = C_PartyInfo and C_PartyInfo.InviteUnit or InviteUnit
+        local inGroup = (UnitInParty and UnitInParty(target)) or (UnitInRaid and UnitInRaid(target))
+        local grouped = IsInGroup and IsInGroup()
+        local leads = not grouped or (UnitIsGroupLeader and UnitIsGroupLeader("player"))
+            or (UnitIsGroupAssistant and UnitIsGroupAssistant("player"))
+        add(L["Invite to group"], "Spell_Holy_PrayerOfHealing", function() invite(target) end,
+            not online or not invite or inGroup or not leads,
+            (not online and offlineTip) or (inGroup and L["Already in your group."])
+                or (not leads and L["Only the group leader or an assistant can invite."]) or missingTip)
+        -- Inspecting needs a unit: the member must be the current target (checked by GUID).
+        local targeted = guid ~= nil and UnitGUID and UnitGUID("target") == guid
+        local canInspect = targeted and InspectUnit and (not CanInspect or CanInspect("target"))
+        add(L["Inspect"], "INV_Misc_Spyglass_02", function() InspectUnit("target") end, not canInspect,
+            (not InspectUnit and missingTip) or (not targeted and L["Target the character to inspect it."])
+                or L["The character is too far away to inspect."])
+    end
+    add(L["Copy character name"], "INV_Scroll_03", function() addon.copyText(L["Character name"], member.displayName) end)
+    divider()
+    -- ForeverGuild functions.
+    add(L["Show character profile"], "INV_Misc_Note_01", function()
+        if not window or not window:IsShown() then toggle() end
+        rosterSelected = name
+        activeTab = "roster"
+        refresh()
+    end)
+    local profile = own and ForeverGuildCharacter or (database and database[name] and database[name].professions)
+    local hasProfessions = profile ~= nil and next(profile) ~= nil
+    local function showRecipes()
+        if not window or not window:IsShown() then toggle() end
+        selected = name
+        if search then search:SetText("") end
+        if window.recipeScroll then window.recipeScroll:SetVerticalScroll(0) end
+        activeTab = "professions"
+        refresh()
+    end
+    add(L["View professions"], "Trade_BlackSmithing", showRecipes, not hasProfessions, L["No profession data from this character yet."])
+    add(L["Create crafting order"], "INV_Hammer_20", showRecipes, own or not hasProfessions or not orderBook,
+        own and L["Not possible for your own character."] or L["No profession data from this character yet."])
+    -- Invitations to own open events: a prepared whisper the player sends with Enter.
+    local ectx = addon.eventContext()
+    local me, now = ectx.player(), ectx.clock()
+    local invitable = {}
+    for _, ev in pairs(guildKey and addon.events.all(guildKey) or {}) do
+        if not ev.stub and ev.mode == "plan" and ev.status == "open" and addon.events.mayManage(ev, me)
+            and addon.events.active(ev, now) then
+            local signed = false
+            for key, signup in pairs(ev.signups or {}) do
+                if signup.state ~= "out" and addon.events.same(key, guid or name) then signed = true end
+            end
+            if not signed and not own then invitable[#invitable + 1] = ev end
+        end
+    end
+    table.sort(invitable, function(a, b) return a.starts < b.starts end)
+    if #invitable == 0 then
+        add(L["Invite to an own event"], "INV_Misc_Note_02", nil, true,
+            own and L["Not possible for your own character."] or L["You have no open event this member is not signed up for."])
+    end
+    for index, ev in ipairs(invitable) do
+        if index > 4 then break end
+        local title = addon.eventsUI.titleOf(ev)
+        local when = addon.eventsUI.when(ev.starts, now)
+        add(L["Invite to “%s”"]:format(title), "INV_Misc_Note_02", function()
+            ChatFrame_OpenChat(("/w %s %s"):format(target, L["EVENT_INVITE_WHISPER"]:format(title, when)))
+        end, not online or not ChatFrame_OpenChat, not online and offlineTip or missingTip)
+    end
+    divider()
+    -- Administration (only with the matching rights).
+    local canNote = guildPermission("CanEditPublicNote")
+    add(L["Edit guild note"], "INV_Feather_05", function()
+        if not window or not window:IsShown() then toggle() end
+        if window.adminSelect then window.adminSelect(name) end
+    end, not canNote, L["Your guild rank may not edit public notes."])
+    local canRoles = canEditMember(name)
+    add(L["Edit roles and specialization"], "Ability_Warrior_BattleShout", function()
+        if not window or not window:IsShown() then toggle() end
+        rosterSelected = name
+        activeTab = "roster"
+        refresh()
+        if window.rosterDetailScroll then
+            window.rosterDetailScroll:SetVerticalScroll(window.rosterDetailScroll:GetVerticalScrollRange())
+        end
+    end, not canRoles, L["Only the character itself or an officer can change roles."])
+    local classColor = RAID_CLASS_COLORS and RAID_CLASS_COLORS[member.class]
+    addon.eventsUI.menu(owner, member.displayName, entries, {
+        titleColor = classColor and { classColor.r, classColor.g, classColor.b } or nil,
+        subtitle = ("%s %s · %s · %s"):format(L["Level"], tostring(member.level or "–"), member.className or "–",
+            online and L["Online"] or L["Offline"]) })
 end
 
 -- Context for Groups & events (EventsUI.lua, EventWizard.lua).

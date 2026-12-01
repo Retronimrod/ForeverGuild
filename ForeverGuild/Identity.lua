@@ -125,9 +125,12 @@ function identity.refresh(rosterEntries, keyOf)
         if list then
             stats.source = "club"
             for _, info in ipairs(list) do
+                local online = info.presence ~= nil and info.presence ~= 3 and info.presence ~= 0
                 add(info.guid, info.name, { memberId = info.memberId, rank = info.guildRank, rankOrder = info.guildRankOrder,
-                    online = info.presence ~= nil and info.presence ~= 3 and info.presence ~= 0, classID = info.classID,
-                    level = info.level, club = true })
+                    online = online, classID = info.classID, level = info.level, club = true,
+                    -- Guild note and current zone (ClubMemberInfo.memberNote/zone, confirmed for the own entry).
+                    memberNote = type(info.memberNote) == "string" and info.memberNote or nil,
+                    zone = online and type(info.zone) == "string" and info.zone ~= "" and info.zone or nil })
                 if isGUID(info.guid) then
                     stats.clubMembers = stats.clubMembers + 1
                     if info.memberId then byMemberId[info.memberId] = info.guid end
@@ -142,7 +145,8 @@ function identity.refresh(rosterEntries, keyOf)
             identity.selfName = self.name
             if isGUID(self.guid) then identity.selfGUID = self.guid end
             add(self.guid, self.name, { memberId = self.memberId, rank = self.guildRank, rankOrder = self.guildRankOrder,
-                isSelf = true, club = true })
+                isSelf = true, club = true, memberNote = type(self.memberNote) == "string" and self.memberNote or nil,
+                zone = type(self.zone) == "string" and self.zone ~= "" and self.zone or nil })
             if self.memberId and isGUID(self.guid) then byMemberId[self.memberId] = self.guid end
         end
     end

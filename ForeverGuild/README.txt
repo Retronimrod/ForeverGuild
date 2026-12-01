@@ -1,4 +1,4 @@
-ForeverGuild 0.9.69 · WoW Forever 1.60.1
+ForeverGuild 0.9.70 · WoW Forever 1.60.1
 
 Installation
 1. Den Ordner ForeverGuild aus der ZIP nach Interface/AddOns kopieren.
@@ -274,6 +274,15 @@ seltener nach (bis alle 10 Minuten), und „Spieler nicht online“-Meldungen
 dafür werden ausgeblendet. Lange stumme Partnerschaften gelten als inaktiv.
 Alle Gildenmitglieder sehen die Partnergilden. Bei einem anderen Realm
 weist das Fenster darauf hin, dass dies nur bei verbundenen Realms klappt.
+
+Neu in 0.9.70
+Gildenroster mit Gildennotiz und Aufenthaltsort, alle Spalten
+sortierbar. Rechtsklick auf ein Mitglied öffnet ein Menü (Anflüstern,
+Freund, Einladen, Inspizieren, Name kopieren, Profil, Berufe,
+Handwerksauftrag, Event-Einladung, Notiz und Rollen bearbeiten).
+Goldener Rahmen und roter Zähler an Handwerksaufträgen und Schwarzem
+Brett; ein versiegelter Brief an der Minimap zeigt ungelesene
+Benachrichtigungen und öffnet die Übersicht.
 
 Neu in 0.9.69
 Gilden und Charaktere werden über die Kennungen von Blizzard erkannt

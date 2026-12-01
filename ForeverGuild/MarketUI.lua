@@ -1889,26 +1889,15 @@ function UI.counts(ctx, all, now)
     return counts
 end
 
-function UI.updateBadge(window, ctx)
-    local tab = window and window.ordersTab
-    if not tab then return end
-    if not tab.marketBadge then
-        local badge = tab:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-        badge:SetPoint("TOPRIGHT", -2, -2)
-        badge:SetTextColor(1, .82, .25)
-        tab.marketBadge = badge
-    end
-    -- Unique orders that need an action or carry an unread notification; never counted twice.
-    local count = 0
-    if market.setting("counters") then
-        local keys = UI.counts(ctx).keys
-        for _, note in ipairs(market.notes(ctx.guild())) do
-            if not note.read then keys[note.key or note.id] = true end
-        end
-        for _ in pairs(keys) do count = count + 1 end
-    end
-    tab.marketBadge:SetText(count > 99 and "99+" or tostring(count))
-    tab.marketBadge:SetShown(count > 0)
+-- Orders that need an action (keys), for the shared counters in Notices.lua; unread
+-- notifications are counted there from the same store, so nothing is counted twice.
+function UI.actionKeys(ctx)
+    if not market.setting("counters") then return {} end
+    return UI.counts(ctx).keys
+end
+
+function UI.updateBadge()
+    if addon.notices then addon.notices.refresh() end
 end
 
 -- Card for the order lists (manager and board share the layout).
@@ -2055,37 +2044,63 @@ function UI.showNotes(ctx)
             local highlight = row:CreateTexture(nil, "HIGHLIGHT")
             highlight:SetAllPoints()
             highlight:SetColorTexture(.82, .53, .20, .12)
-            row.dot = row:CreateTexture(nil, "ARTWORK")
+            row.dot = row:CreateTexture(nil, "OVERLAY")
             row.dot:SetSize(8, 8)
-            row.dot:SetPoint("LEFT", 6, 6)
+            row.dot:SetPoint("TOPLEFT", 4, -4)
             row.dot:SetColorTexture(1, .82, .25, 1)
+            row.icon = row:CreateTexture(nil, "ARTWORK")
+            row.icon:SetSize(30, 30)
+            row.icon:SetPoint("LEFT", 8, 0)
+            row.icon:SetTexCoord(.07, .93, .07, .93)
             row.title = text(row, "GameFontNormal")
-            row.title:SetPoint("TOPLEFT", 20, -5)
+            row.title:SetPoint("TOPLEFT", 46, -5)
             row.title:SetPoint("RIGHT", -90, 0)
             row.time = text(row, "GameFontHighlightSmall", "RIGHT")
             row.time:SetPoint("TOPRIGHT", -6, -6)
             row.detail = text(row, "GameFontHighlightSmall")
             row.detail:SetPoint("TOPLEFT", row.title, "BOTTOMLEFT", 0, -4)
             row.detail:SetPoint("RIGHT", -6, 0)
-            row:SetScript("OnClick", function(self)
-                local entry = self.entry
+            row:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+            local function open(entry)
                 entry.read = true
                 ctx.updateNotice()
-                if entry.key then
+                if entry.eventId and addon.eventContext then
+                    notesFrame:Hide()
+                    addon.eventContext().openEvent(entry.eventId)
+                elseif entry.key then
                     notesFrame:Hide()
                     ctx.openOrder(entry.key)
                 else
                     UI.showNotes(ctx)
                 end
+            end
+            row:SetScript("OnClick", function(self, button)
+                local entry = self.entry
+                if button ~= "RightButton" then open(entry); return end
+                -- Context menu: open, mark this one read/unread, mark all read.
+                local canOpen = entry.eventId ~= nil or entry.key ~= nil
+                addon.eventsUI.menu(self, self.title:GetText(), {
+                    { text = L["Open"], icon = "Interface\\Icons\\INV_Misc_Note_01", disabled = not canOpen, func = function() open(entry) end },
+                    { text = entry.read and L["Mark as unread"] or L["Mark as read"], icon = "Interface\\Icons\\INV_Letter_15",
+                        func = function() entry.read = not entry.read; ctx.updateNotice(); UI.showNotes(ctx) end },
+                    { divider = true },
+                    { text = L["Mark all as read"], icon = "Interface\\Icons\\INV_Letter_02",
+                        func = function() market.markRead(ctx.guild()); ctx.updateNotice(); UI.showNotes(ctx) end },
+                })
             end)
             return row
         end, function(row, entry)
             row.entry = entry
             row.dot:SetShown(not entry.read)
-            row.title:SetText(eventText({ code = entry.code, n = entry.n }, nil))
+            local category = addon.notices and addon.notices.category(entry) or "order"
+            row.icon:SetTexture(entry.icon or (category == "public" and ctx.boardIcon)
+                or "Interface\\AddOns\\ForeverGuild\\Art\\TabOrders")
+            row.icon:SetDesaturated(entry.read == true)
+            row.title:SetText(entry.source == "event" and (entry.title or "") or eventText({ code = entry.code, n = entry.n }, nil))
             color(row.title, entry.read and MUTED or GOLD)
             row.time:SetText(date("%d.%m. %H:%M", entry.at))
-            row.detail:SetText((entry.item or "") .. (entry.person and ("   |cffbfb29a" .. entry.person .. "|r") or ""))
+            row.detail:SetText(entry.source == "event" and (entry.detail or "")
+                or ((entry.item or "") .. (entry.person and ("   |cffbfb29a" .. entry.person .. "|r") or "")))
         end)
         notesFrame.list.scroll:SetPoint("TOPLEFT", 8, -8)
         notesFrame.list.scroll:SetPoint("BOTTOMRIGHT", -28, 8)

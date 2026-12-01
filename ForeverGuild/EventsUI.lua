@@ -441,9 +441,23 @@ function UI.remindStart(ctx, reminder)
         id = events.id(ev.owner, ev.token), icon = (events.byCategory[ev.cat] or events.byCategory.other).icon })
 end
 
+-- Entry in the shared notification store (overview, tab counters, minimap letter).
+function UI.storeNotice(ctx, code, ev, member, key)
+    if code == "soon" or not addon.notices then return end
+    local guild, now = ctx.guild(), ctx.clock()
+    local title = L[NOTE_TEXT[code] or "%s"]
+    if code == "new" then title = title:format(UI.categoryLabel(ev))
+    elseif code == "signup" or code == "withdrawn" then title = title:format(ctx.displayName(member)) end
+    local id = events.id(ev.owner, ev.token)
+    addon.notices.addEvent(guild, key, { code = code, key = id, eventId = id, title = title,
+        detail = ("%s  ·  %s  ·  %s"):format(UI.titleOf(ev), UI.when(ev.starts, now), L["Organizer: %s"]:format(ctx.displayName(ev.owner))),
+        icon = (events.byCategory[ev.cat] or events.byCategory.other).icon }, now)
+end
+
 function UI.notify(ctx, code, ev, member, key)
     local guild, now = ctx.guild(), ctx.clock()
     if not guild or not events.once(guild, key, now) then return end
+    UI.storeNotice(ctx, code, ev, member, key)
     if code == "new" then UI.announceNew(ctx, ev); return end
     local title = L[NOTE_TEXT[code] or "%s"]
     if code == "new" then title = title:format(UI.categoryLabel(ev))
@@ -706,18 +720,16 @@ function UI.diagnosticLines(ctx, version)
     return lines
 end
 
--- Badge: new events since the last visit and open actions (pending sign-ups to confirm,
--- loot agreements to confirm again). Each event counts once.
-function UI.badgeCount(ctx)
+-- Open actions at the bulletin board (pending sign-ups to confirm, loot agreements to
+-- confirm again), keyed by event ID. New events and changes come from the shared
+-- notification store (Notices.lua), so nothing is counted twice.
+function UI.badgeKeys(ctx)
     local guild, me, now = ctx.guild(), ctx.player(), ctx.clock()
-    if not guild or not UI.setting("counters") then return 0 end
-    local store, keys = events.store(guild), {}
+    local keys = {}
+    if not guild or not UI.setting("counters") then return keys end
+    local store = events.store(guild)
     for id, ev in pairs(store.events) do
         if not ev.stub and events.active(ev, now) and ctx.isMember(ev.owner) then
-            if not events.same(ev.owner, me) and not store.read[id] and UI.preferredCategory(ev.cat)
-                and (ev.created or 0) > now - 3 * DAY and UI.ownerAllowed(ctx, ev) then
-                keys[id] = true
-            end
             if events.mayManage(ev, me) and ev.approve then
                 local roster = events.roster(ev)
                 if roster.counts.pending > 0 then keys[id] = true end
@@ -726,29 +738,27 @@ function UI.badgeCount(ctx)
             if mine and mine.state ~= "out" and ev.loot and (mine.lootAck or 0) < (ev.lootRev or 0) then keys[id] = true end
         end
     end
+    return keys
+end
+
+function UI.badgeCount(ctx)
     local count = 0
-    for _ in pairs(keys) do count = count + 1 end
+    for _ in pairs(UI.badgeKeys(ctx)) do count = count + 1 end
     return count
 end
 
-function UI.updateBadge(ctx)
-    local tab = ctx.boardTab()
-    if not tab then return end
-    if not tab.eventBadge then
-        local badge = tab:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-        badge:SetPoint("BOTTOMRIGHT", -2, 3)
-        badge:SetTextColor(.55, .88, .60)
-        tab.eventBadge = badge
-    end
-    local count = UI.badgeCount(ctx)
-    tab.eventBadge:SetText(count > 99 and "99+" or tostring(count))
-    tab.eventBadge:SetShown(count > 0)
+-- Counters live in Notices.lua (shared for all tabs and the minimap letter).
+function UI.updateBadge()
+    if addon.notices then addon.notices.refresh() end
 end
 
-function UI.markRead(ctx, ev)
+-- explicit: the player opened this event (click, link, notification). Only then its
+-- notifications count as read; showing the view alone never marks anything.
+function UI.markRead(ctx, ev, explicit)
     local guild = ctx.guild()
     if guild and ev and ev.kind == "event" then
         events.store(guild).read[ev.id] = ctx.clock()
+        if explicit and addon.notices then addon.notices.markEventRead(guild, ev.id) end
         UI.updateBadge(ctx)
     end
 end
@@ -1282,6 +1292,8 @@ end
 function UI.select(id)
     if not view then return end
     view.selection = id
+    local guild = view.ctx.guild()
+    if guild and addon.notices then addon.notices.markEventRead(guild, id) end
     view.tab = "overview"
     for _, ev in ipairs(UI.cache or UI.collect(view.ctx)) do
         if ev.id == id and not UI.isActive(ev, view.ctx.clock()) then view.tab = "history" end
@@ -1363,7 +1375,7 @@ function UI.render()
         if not card then
             card = UI.card(view.content, ctx, function(selected)
                 view.selection = selected.id
-                UI.markRead(ctx, selected)
+                UI.markRead(ctx, selected, true)
                 UI.render()
             end, function(selected) UI.openSignup(ctx, selected) end)
             view.cards[cardIndex] = card
@@ -2282,6 +2294,8 @@ local function buildMenu()
     menu:SetBackdropBorderColor(.72, .53, .27)
     menu.title = text(menu, "GameFontNormal")
     menu.title:SetPoint("TOPLEFT", 12, -10)
+    menu.subtitle = text(menu, "GameFontHighlightSmall")
+    menu.subtitle:SetPoint("TOPLEFT", menu.title, "BOTTOMLEFT", 0, -3)
     menu.rows, menu.lines = {}, {}
     menu:SetScript("OnHide", function() catcher:Hide(); GameTooltip:Hide() end)
     tinsert(UISpecialFrames, "ForeverGuildEventMenu")
@@ -2292,11 +2306,19 @@ function UI.closeMenu()
     if menu and menu:IsShown() then menu:Hide() end
 end
 
-function UI.menu(owner, title, entries)
+-- opts (optional): titleColor { r, g, b } (e.g. class color), subtitle (second header line).
+function UI.menu(owner, title, entries, opts)
     if not menu then buildMenu() end
     menu:Hide()
+    opts = opts or {}
     menu.title:SetText(title or "")
-    local y, width, rowIndex, lineIndex = -32, menu.title:GetStringWidth() + 24, 0, 0
+    color(menu.title, opts.titleColor or GOLD)
+    menu.subtitle:SetText(opts.subtitle or "")
+    menu.subtitle:SetShown(opts.subtitle ~= nil)
+    color(menu.subtitle, { .85, .77, .63 })
+    local y = opts.subtitle and -46 or -32
+    local width = math.max(menu.title:GetStringWidth(), opts.subtitle and menu.subtitle:GetStringWidth() or 0) + 24
+    local rowIndex, lineIndex = 0, 0
     for _, entry in ipairs(entries) do
         if entry.divider then
             lineIndex = lineIndex + 1
