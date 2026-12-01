@@ -50,7 +50,8 @@ local MONTHS = { "January", "February", "March", "April", "May", "June", "July",
 -- Settings ---------------------------------------------------------------------------------------------
 UI.defaults = { view = "overview", runtime = 60, match = true, sound = true, popup = true, chat = true,
     partners = true, fitsOnly = false, archiveDone = true, keepDays = 30, combat = false,
-    r1440 = false, r60 = true, r30 = false, r15 = true, r0 = true, prefRoles = "" }
+    r1440 = false, r60 = true, r30 = false, r15 = true, r0 = true, prefRoles = "",
+    announce = true, remind15 = true, remindSound = false }
 
 function UI.setting(key)
     local saved = ForeverGuildSettings and ForeverGuildSettings.events
@@ -414,10 +415,36 @@ function UI.pushToast(ctx, entry)
     showNext(ctx)
 end
 
+-- New events: one local chat line (golden prefix, clickable event name), no pop-up, no
+-- sound, nothing in the guild chat. Once per event and account (events.once is saved).
+function UI.announceNew(ctx, ev)
+    local saved = ForeverGuildSettings and ForeverGuildSettings.events
+    local announce = UI.setting("announce")
+    if saved and saved.announce == nil and saved.match == false then announce = false end -- former option
+    if not announce or not UI.preferredCategory(ev.cat) then return end
+    local id = events.id(ev.owner, ev.token)
+    local title = UI.titleOf(ev)
+    local name = (EventRegistry and EventRegistry.RegisterCallback)
+        and ("|cffffd100|Haddon:ForeverGuild:event:%s|h[%s]|h|r"):format(id, title) or title
+    print(("|cffffd100[ForeverGuild]|r " .. L["%s has planned a new event: %s – %s."]):format(
+        ctx.displayName(ev.owner), name, UI.when(ev.starts, ctx.clock())))
+end
+
+-- Start reminder: pop-up only for binding participants (organizer or confirmed).
+function UI.remindStart(ctx, reminder)
+    local ev, now = reminder.ev, ctx.clock()
+    local minutes = math.max(1, math.ceil(reminder.seconds / 60))
+    local title = minutes == 1 and L["Your event starts in one minute!"] or L["Your event starts in %d minutes!"]:format(minutes)
+    if UI.setting("remindSound") and PlaySound and SOUNDKIT and SOUNDKIT.TELL_MESSAGE then pcall(PlaySound, SOUNDKIT.TELL_MESSAGE) end
+    UI.pushToast(ctx, { title = title, name = UI.titleOf(ev),
+        info = UI.when(ev.starts, now) .. "\n" .. L["Organizer: %s"]:format(ctx.displayName(ev.owner)),
+        id = events.id(ev.owner, ev.token), icon = (events.byCategory[ev.cat] or events.byCategory.other).icon })
+end
+
 function UI.notify(ctx, code, ev, member, key)
     local guild, now = ctx.guild(), ctx.clock()
     if not guild or not events.once(guild, key, now) then return end
-    if code == "new" and (not UI.setting("match") or not UI.preferredCategory(ev.cat)) then return end
+    if code == "new" then UI.announceNew(ctx, ev); return end
     local title = L[NOTE_TEXT[code] or "%s"]
     if code == "new" then title = title:format(UI.categoryLabel(ev))
     elseif code == "signup" or code == "withdrawn" then title = title:format(ctx.displayName(member)) end
@@ -515,16 +542,13 @@ function UI.tick(ctx)
     end
     local keep = math.max(7, UI.setting("keepDays"))
     events.tick(guild, me, now, ctx.send, keep)
-    for _, reminder in ipairs(events.dueReminders(guild, me, now, UI.reminderOffsets())) do
-        local ev = reminder.ev
-        local textValue
-        if reminder.offset == 0 then textValue = L["Your %s starts now!"]:format(UI.categoryLabel(ev))
-        elseif reminder.offset >= 60 then
-            textValue = L["Your %s starts in %s!"]:format(UI.categoryLabel(ev), UI.duration(reminder.offset))
-        else
-            textValue = L["Your %s starts in %d minutes!"]:format(UI.categoryLabel(ev), reminder.offset)
+    if UI.setting("remind15") then
+        for _, reminder in ipairs(events.dueStartReminders(guild, me, now)) do
+            local ev = reminder.ev
+            if not ctx.hidden(ev) and UI.ownerAllowed(ctx, ev) and events.once(guild, reminder.key, now) then
+                UI.remindStart(ctx, reminder)
+            end
         end
-        UI.notify(ctx, "soon", ev, textValue, reminder.key)
     end
     UI.updateBadge(ctx)
 end
@@ -1667,7 +1691,7 @@ function UI.fillDetail(detail, ev, ctx)
             item.name:SetText(label)
             color(item.name, UI.classColor(ctx, entry.name))
             item.tooltip = function(self) UI.memberTooltip(ctx, self, entry.name, entry) end
-            if entry.name ~= ev.owner then
+            if not events.same(entry.name, ev.owner) then
                 item:SetScript("OnClick", function(self, mouse) if mouse == "RightButton" then UI.memberMenu(ctx, ev, entry, self) end end)
             end
         end)
@@ -2188,18 +2212,33 @@ function UI.registerSettings(S, ctx)
         get = function() return UI.setting("keepDays") end, set = function(value) UI.set("keepDays", value) end })
 
     S.page("notifyEvents", "notify", "Groups & events")
-    option("notifyEvents", "match", L["New suitable groups and events"], L["When a guild member posts an activity you prefer."])
-    option("notifyEvents", "popup", L["Pop-up notifications"], L["Compact window with “Open event”."])
-    option("notifyEvents", "chat", L["Chat notifications"], L["A short line in the chat window."])
-    option("notifyEvents", "sound", L["Notification sound"], L["Plays the whisper sound of the client."], { keywords = "sound ton audio" })
+    option("notifyEvents", "announce", L["Announce new events in the chat"],
+        L["A line in your own chat window with organizer, date and a clickable event name. No pop-up, no sound, nothing in the guild chat."],
+        { keywords = "chat neu new" })
+    option("notifyEvents", "remind15", L["Show an event reminder 15 minutes before the start"],
+        L["Only for events you organize or are confirmed for; not for tentative, pending or waitlisted sign-ups."],
+        { keywords = "erinnerung reminder" })
+    option("notifyEvents", "remindSound", L["Play a reminder sound"], L["Plays the whisper sound of the client with the reminder."],
+        { keywords = "sound ton audio" })
+    option("notifyEvents", "popup", L["Pop-ups about sign-ups and changes"],
+        L["For example confirmations, cancellations and changed dates. New events are never shown as a pop-up."])
+    option("notifyEvents", "chat", L["Chat lines about sign-ups and changes"], L["A short line in the chat window."])
+    option("notifyEvents", "sound", L["Sound for sign-ups and changes"], L["Plays the whisper sound of the client."], { keywords = "sound ton audio" })
     option("notifyEvents", "combat", L["Pop-ups during combat (otherwise shown afterwards)"], L["Off: pop-ups wait until combat has ended."])
     option("notifyEvents", "counters", L["Counter at the bulletin board"],
         L["New events and open actions such as sign-ups to confirm. Each event counts once."])
     UI.defaults.counters = true
-    for _, entry in ipairs({ { 1440, L["Reminder 24 hours before"] }, { 60, L["Reminder one hour before"] },
-        { 30, L["Reminder 30 minutes before"] }, { 15, L["Reminder 15 minutes before"] }, { 0, L["Reminder at the start"] } }) do
-        option("notifyEvents", "r" .. entry[1], entry[2], L["For events you organize or signed up for."], { keywords = "erinnerung reminder" })
-    end
+end
+
+-- Clickable event names in chat lines ("addon:" links, as used by ForeverAuras on WoW Forever).
+if EventRegistry and EventRegistry.RegisterCallback then
+    EventRegistry:RegisterCallback("SetItemRef", function(_, link)
+        local id = type(link) == "string" and link:match("^addon:ForeverGuild:event:(.+)$")
+        if id and addon.eventContext then
+            local ctx = addon.eventContext()
+            if ctx and ctx.openEvent then ctx.openEvent(id) end
+        end
+    end)
 end
 
 -- Expires automatic archiving: completed/cancelled events older than a day.
@@ -2502,7 +2541,7 @@ function UI.memberEntries(ctx, ev, entry)
         list[#list + 1] = item
     end
     add(L["Show character info"], function() ctx.showMember(entry.name) end, ICONS.details, { disabled = member == nil })
-    if entry.name ~= me then
+    if not events.same(entry.name, me) then
         add(L["Whisper"], function() ctx.whisper(entry.name) end, ICONS.whisper, { disabled = not online,
             tooltip = not online and L["This player is offline."] or nil })
         if manage then
@@ -2510,7 +2549,7 @@ function UI.memberEntries(ctx, ev, entry)
                 tooltip = L["Sends a normal group invitation; the player accepts it in the game."] })
         end
     end
-    if manage and entry.name ~= ev.owner and entry.status ~= "out" then
+    if manage and not events.same(entry.name, ev.owner) and entry.status ~= "out" then
         list[#list + 1] = { divider = true }
         local placed = entry.status == "confirmed" or entry.status == "tentative" or entry.status == "attended"
         if entry.status == "waitlist" then

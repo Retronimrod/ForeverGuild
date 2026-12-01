@@ -453,12 +453,80 @@ foreign.id, foreign.kind = E.id(foreign.owner, foreign.token), "event"
 UI.notify(ctx, "confirmed", foreign, nil, "confirmed:x:1")
 UI.notify(ctx, "confirmed", foreign, nil, "confirmed:x:1")
 check("notification de-duplicated", printed == 1, printed)
+-- Start reminder: pop-up only for binding participants, once per character and start time.
+local toasts = {}
+local pushToast = UI.pushToast
+UI.pushToast = function(c, toastEntry) toasts[#toasts + 1] = toastEntry; return pushToast(c, toastEntry) end
+local mine = foreign.signups[me]
 now = foreign.starts - 14 * 60
 printed = 0
 UI.tick(ctx)
-check("reminder 15 minutes before", printed == 1, printed)
+check("pending sign-up: no reminder", #toasts == 0, #toasts)
+mine.state = "tent"
+foreign.decisions[me] = { d = "C", role = mine.role, mrev = mine.rev, drev = 1 }
 UI.tick(ctx)
-check("reminder not repeated", printed == 1, printed)
+check("tentative sign-up: no reminder", #toasts == 0, #toasts)
+foreign.decisions[me] = { d = "W", role = mine.role, mrev = mine.rev, drev = 2 }
+mine.state = "in"
+UI.tick(ctx)
+check("waitlist: no reminder", #toasts == 0, #toasts)
+foreign.decisions[me] = { d = "C", role = mine.role, mrev = mine.rev, drev = 3 }
+UI.tick(ctx)
+check("confirmed participant gets the reminder", #toasts == 1, #toasts)
+check("reminder text with the remaining time", toasts[1] ~= nil and toasts[1].title == L["Your event starts in %d minutes!"]:format(14), toasts[1] and toasts[1].title)
+check("reminder shows organizer and date", toasts[1] ~= nil and toasts[1].info:find(L["Organizer: %s"]:format("Bert"), 1, true) ~= nil, toasts[1] and toasts[1].info)
+check("reminder opens the event", toasts[1] ~= nil and toasts[1].id == E.id(foreign.owner, foreign.token))
+check("no chat line for the reminder", printed == 0, printed)
+UI.tick(ctx)
+check("reminder not repeated (also not after a reload: saved key)", #toasts == 1, #toasts)
+foreign.starts = foreign.starts + 3600
+now = foreign.starts - 10 * 60
+UI.tick(ctx)
+check("moved event: reminder again for the new time", #toasts == 2, #toasts)
+foreign.starts = foreign.starts + 3600
+now = foreign.starts - 5 * 60
+foreign.status = "cancelled"
+UI.tick(ctx)
+check("cancelled event: no reminder", #toasts == 2, #toasts)
+foreign.status = "open"
+mine.state = "out"
+mine.rev = mine.rev + 1
+UI.tick(ctx)
+check("withdrawn: no reminder", #toasts == 2, #toasts)
+now = foreign.starts + 60
+mine.state = "in"
+foreign.decisions[me] = { d = "C", role = mine.role, mrev = mine.rev, drev = 4 }
+UI.tick(ctx)
+check("past event: no reminder", #toasts == 2, #toasts)
+UI.set("remind15", false)
+foreign.starts = now + 600
+UI.tick(ctx)
+check("reminder can be switched off", #toasts == 2, #toasts)
+UI.set("remind15", nil)
+-- New events: one chat line with golden prefix and clickable name, no pop-up.
+local lines = {}
+_G.print = function(line) lines[#lines + 1] = line end
+local newEv = E.create(G, "Cora-Realm", { cat = "dungeon", mode = "plan", title = "Stratholme", starts = now + 86400,
+    model = "dungeon", slots = { T = 1, H = 1, D = 3 }, ownerRole = "T", dungeon = 25 }, now)
+_G.EventRegistry = { RegisterCallback = function() end }
+local toastsBefore = #toasts
+UI.received(ctx, { { code = "new", ev = newEv, rev = 1 } })
+UI.received(ctx, { { code = "new", ev = newEv, rev = 1 } })
+check("new event: exactly one chat line", #lines == 1, #lines)
+check("golden ForeverGuild prefix", lines[1] ~= nil and lines[1]:find("|cffffd100[ForeverGuild]|r", 1, true) == 1, lines[1])
+check("organizer, title and date in the line", lines[1] ~= nil and lines[1]:find("Cora", 1, true) ~= nil
+    and lines[1]:find("Stratholme", 1, true) ~= nil and lines[1]:find(UI.when(newEv.starts, now), 1, true) ~= nil)
+check("event name is a link to the details", lines[1] ~= nil and lines[1]:find("|Haddon:ForeverGuild:event:" .. E.id(newEv.owner, newEv.token), 1, true) ~= nil)
+check("new event: no pop-up", #toasts == toastsBefore, #toasts)
+_G.EventRegistry = nil
+UI.set("announce", false)
+local other = E.create(G, "Cora-Realm", { cat = "dungeon", mode = "plan", title = "Scholomance", starts = now + 86400,
+    model = "dungeon", slots = { T = 1, H = 1, D = 3 }, ownerRole = "T", dungeon = 2 }, now)
+UI.received(ctx, { { code = "new", ev = other, rev = 1 } })
+check("announcement can be switched off", #lines == 1, #lines)
+UI.set("announce", nil)
+_G.print = function() printed = printed + 1 end
+UI.pushToast = pushToast
 
 -- Menu closes with Escape-able frame and the view.
 check("menu frame is opaque and registered for Escape", _G.ForeverGuildEventMenu ~= nil)
@@ -475,7 +543,14 @@ check("legacy date taken over", closedLegacy ~= nil, wizard.error:GetText())
 -- Settings page registers.
 local S = addon.settingsUI
 UI.registerSettings(S, ctx)
-check("settings registered", S.byPage.events and #S.byPage.events >= 5 and #S.byPage.notifyEvents >= 10)
+check("settings registered", S.byPage.events and #S.byPage.events >= 5 and #S.byPage.notifyEvents >= 8)
+local keys = {}
+for _, option in ipairs(S.byPage.notifyEvents or {}) do keys[option.label] = option end
+check("option: announce new events in the chat (default on)", keys[L["Announce new events in the chat"]] ~= nil and keys[L["Announce new events in the chat"]].default == true)
+check("option: reminder 15 minutes before (default on)", keys[L["Show an event reminder 15 minutes before the start"]] ~= nil
+    and keys[L["Show an event reminder 15 minutes before the start"]].default == true)
+check("option: reminder sound (default off)", keys[L["Play a reminder sound"]] ~= nil and keys[L["Play a reminder sound"]].default == false)
+check("no option for new events as pop-up", keys[L["Pop-up notifications"]] == nil and keys[L["New suitable groups and events"]] == nil)
 
 -- Event sync (0.9.67): an event whose organizer arrives with a surname ("Sonarok Nimrison-Realm"
 -- in addon messages, "Sonarok-Realm" in his own packets) is stored and shown at once in every

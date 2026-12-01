@@ -472,5 +472,127 @@ with(late, late.E.requestSync, G, late.name, now, false)
 run(45)
 check("17 existing events reach a client again after the update", stored(late, fid) ~= nil and not stored(late, fid).stub, true)
 
+-- 18. Blizzard identities (0.9.69): GUIDs as technical identity, names only for display. -----------------
+-- Each client has its own Identity module over the same guild member data (C_Club mock). The
+-- sender passed to receive() is the GUID that belongs to the server-reported sender name.
+newWorld()
+local GUIDS = { son = "Player-6941-00600928", gru = "Player-6941-00600A11", mal = "Player-6941-00600D44",
+    bob = "Player-6941-00600C33" }
+local clubMembers = {
+    { guid = GUIDS.son, memberId = 2, name = "Sonarok Nimrison", presence = 1 },
+    { guid = GUIDS.gru, memberId = 5, name = "Gruffi Og", presence = 1 },
+    { guid = GUIDS.mal, memberId = 6, name = "Mallory Falsch", presence = 1 },
+    { guid = GUIDS.bob, memberId = 9, name = "Bob Bauer", presence = 3 },
+}
+local function presence(guid, online)
+    for _, info in ipairs(clubMembers) do if info.guid == guid then info.presence = online and 1 or 3 end end
+end
+local function guidClient(key, shown, locale)
+    local c = client(GUIDS[key], shown, locale)
+    local idAddon = {}
+    assert(loadfile("ForeverGuild/Identity.lua"))("ForeverGuild", idAddon)
+    local I = idAddon.identity
+    I.localRealm = ""
+    I.api = { clubId = function() return 77 end, selfGUID = function() return GUIDS[key] end,
+        selfInfo = function() return nil end, members = function() return clubMembers end }
+    I.attach({})
+    I.refresh({}, nil)
+    c.I = I
+    c.E.localRealm = ""
+    c.E.resolve = I.guidOf
+    c.E.nameOf = I.nameOf
+    return c
+end
+son = guidClient("son", "Sonarok Nimrison-", "deDE")
+gru = guidClient("gru", "Gruffi Og-", "enUS")
+local mal = guidClient("mal", "Mallory Falsch-", "enUS")
+local gbob = guidClient("bob", "Bob Bauer-", "enUS")
+gbob.online = false
+local function refreshAll() for _, c in ipairs(world.list) do c.I.refresh({}, nil) end end
+ctxFor = function(c)
+    return { player = c.name, now = now, canPost = function() return true end,
+        canon = function(name) return c.I.guidOf(name) or name end,
+        isMember = function(name) return c.I.isMember(name) end,
+        isOnline = function(name) local entry = c.I.member(name); return entry ~= nil and entry.online == true end }
+end
+-- Delivery with the server-reported name turned into the GUID by the receiver.
+deliver = function()
+    local guard = 0
+    while #world.queue > 0 and guard < 5000 do
+        guard = guard + 1
+        local item = table.remove(world.queue, 1)
+        if item.to.online then
+            with(item.to, function()
+                local senderId = item.to.I.sender(item.from.shown)
+                if senderId then
+                    local _, notes = item.to.E.receive(G, senderId, item.packet, ctxFor(item.to))
+                    for _, note in ipairs(notes or {}) do item.to.notes[#item.to.notes + 1] = note.code end
+                end
+            end)
+        end
+    end
+end
+local gev, gid = create(son, rep({ title = "GUID-Event" }))
+run(6)
+check("18 event ID uses the organizer's GUID", gid:find(GUIDS.son, 1, true) == 1, true)
+check("18 organizer's display name travels with the event", gev.ownerName, "Sonarok Nimrison")
+local gcopy = stored(gru, gid)
+check("18 EN client receives the DE organizer's event", gcopy ~= nil and not gcopy.stub, true)
+check("18 display name on the receiver", gcopy and gcopy.ownerName, "Sonarok Nimrison")
+check("18 received directly (organizer confirmed by sender)", gcopy and gcopy.via, nil)
+with(gru, function()
+    local s = gru.E.signUp(gcopy, gru.name, { state = "in" }, now)
+    sender(gru)(gru.E.signupPacket(gcopy, s))
+end)
+deliver()
+check("18 sign-up stored under Gruffi's GUID", gev.signups[GUIDS.gru] ~= nil, true)
+with(son, function()
+    for _, change in ipairs(son.E.reconcile(gev, now)) do sender(son)(son.E.decisionPacket(gev, change.name, change.decision)) end
+end)
+deliver()
+check("18 decision addressed by GUID reaches Gruffi", gcopy.decisions[GUIDS.gru] ~= nil and has(gru.notes, "confirmed"), true)
+-- Start reminders follow the GUID identity: organizer and confirmed participant only.
+check("18 organizer is a binding participant", son.E.bindingParticipant(gev, GUIDS.son), true)
+check("18 confirmed participant by GUID", gru.E.bindingParticipant(gcopy, GUIDS.gru), true)
+check("18 same check with a name spelling of the GUID", gru.E.bindingParticipant(gcopy, "Gruffi-Og"), true)
+check("18 member without sign-up is not", gru.E.bindingParticipant(gcopy, GUIDS.bob), false)
+local due = with(gru, gru.E.dueStartReminders, G, GUIDS.gru, gcopy.starts - 600)
+check("18 reminder due for the confirmed participant", #due == 1 and due[1].key:find(GUIDS.gru, 1, true) ~= nil, true)
+check("18 no reminder an hour before", #with(gru, gru.E.dueStartReminders, G, GUIDS.gru, gcopy.starts - 3600), 0)
+-- Manipulated identity: Mallory claims Sonarok's GUID as organizer of a new event.
+local forgedNew = son.E.packets(gev)[1]:gsub("~" .. gev.token:gsub("%-", "%%-") .. "~", "~" .. (now - 5) .. "-99~")
+with(gru, function() gru.E.receive(G, gru.I.sender(mal.shown), forgedNew, ctxFor(gru)) end)
+check("18 foreign GUID while the organizer is online: refused", gru.E.lastReject, "forwarding refused: organizer is online")
+local forgedEdit = son.E.packets(gev)[1]:gsub("~open~", "~cancelled~"):gsub("^(EH~[^~]+~[^~]+~)(%d+)", function(p) return p .. "8" end)
+with(gru, function() gru.E.receive(G, gru.I.sender(mal.shown), forgedEdit, ctxFor(gru)) end)
+check("18 forged change of a confirmed event refused", gcopy.status, "open")
+check("18 sender identity cannot be claimed in the packet", gru.I.verify(mal.shown, GUIDS.son), false)
+-- Organizer offline: another member forwards the event to a later login.
+son.online = false
+presence(GUIDS.son, false)
+gbob.online = true
+presence(GUIDS.bob, true)
+refreshAll()
+with(gbob, gbob.E.requestSync, G, gbob.name, now, false)
+run(45)
+local bcopyG = stored(gbob, gid)
+check("18 later login gets the event from Gruffi", bcopyG ~= nil and not bcopyG.stub and bcopyG.title == "GUID-Event", true)
+check("18 forwarded copy is marked with the forwarding member", bcopyG ~= nil and bcopyG.via ~= nil and bcopyG.via ~= GUIDS.son, true)
+check("18 forwarded sign-up keeps Gruffi's GUID", bcopyG and bcopyG.signups[GUIDS.gru] ~= nil, true)
+-- Old event of 0.9.68 (name as organizer) still works with GUID identities.
+son.online = true
+presence(GUIDS.son, true)
+refreshAll()
+local legacyEv = with(son, function()
+    local e = son.E.create(G, "Sonarok-Nimrison", rep({ title = "Altes Event" }), now)
+    son.E.flush(e, sender(son), now)
+    return e
+end)
+run(6)
+local legacyId = son.E.id(legacyEv.owner, legacyEv.token)
+check("18 event with name as organizer (0.9.68) still accepted", stored(gru, legacyId) ~= nil and stored(gru, legacyId).via == nil, true)
+check("18 old organizer name and GUID are the same character", gru.E.same("Sonarok-Nimrison", GUIDS.son), true)
+check("18 own old event recognized as own", son.E.same(legacyEv.owner, son.name), true)
+
 print(fails == 0 and "\nALL OK" or ("\n%d FAILED"):format(fails))
 os.exit(fails == 0 and 0 or 1)

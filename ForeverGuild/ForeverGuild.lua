@@ -5,7 +5,7 @@ local bankScan, startBankScan, scanVisibleBank, requestBankSnapshot
 local lastBankRequest, lastBankReply = -60, -60
 local showOrderMenu, showOrderDialog, orderMenu, orderDialog, orderChannel
 local orderNotice, updateOrderNotice
-local addonVersion = "0.9.68"
+local addonVersion = "0.9.69"
 local settingsWindow, minimapIcon, guildShortcut
 local updateGuildShortcut
 local prefix, rolePrefix = "ForeverGuild1", "ForeverGuildRole"
@@ -99,6 +99,9 @@ end
 -- "Sonarok Nimrison"). Only a unique roster entry is returned; two candidates (for example
 -- the same given name with different surnames) are never merged.
 local function roleMemberKey(name)
+    -- Shared resolution (Identity.lua): Blizzard member data decides when available.
+    local known = addon.identity.rosterKey(name)
+    if known and (known == player or roster[known]) then return known end
     local key = fullName(name)
     if key == player or roster[key] then return key end
     if not addon.events.parseName(key) then return key end
@@ -579,11 +582,12 @@ end
 
 local function updateRoster()
     if not database or not GetNumGuildMembers or not GetGuildRosterInfo then return end
-    local current = {}
+    local current, rows = {}, {}
     for index = 1, GetNumGuildMembers() do
-        local name, rank, rankIndex, level, class, zone, _, _, online, _, classFile = GetGuildRosterInfo(index)
+        local name, rank, rankIndex, level, class, zone, _, _, online, _, classFile, _, _, _, _, _, guid = GetGuildRosterInfo(index)
         if type(name) == "string" then
             local key = fullName(name)
+            rows[#rows + 1] = { name = name, guid = guid, key = key, rankIndex = rankIndex, online = online }
             local displayName = name:match("^[^-]+")
             local previous = current[key]
             if not previous or #displayName > #previous.displayName then
@@ -602,6 +606,29 @@ local function updateRoster()
     if next(current) then
         roster = current
         normalizeRoleRecords()
+    end
+    addon.refreshIdentity(rows)
+end
+
+-- Blizzard identities (Identity.lua): rebuilt at most every 5 seconds from the club member
+-- list and the roster; afterwards the repeatable migration of the event data runs.
+function addon.refreshIdentity(rows, force)
+    local ident = addon.identity
+    local function serverNow() return GetServerTime and GetServerTime() or time() end
+    ident.selfKey, ident.currentGuild, ident.now = player, guildKey, serverNow
+    if not force and GetTime() - (addon.identityRefreshedAt or -60) < 5 then return end
+    addon.identityRefreshedAt = GetTime()
+    local ok, err = pcall(ident.refresh, rows, fullName)
+    if not ok then diagnose("ERROR", "identity", err); return end
+    if guildKey and ident.ready() and ident.migrationDue(guildKey) and ForeverGuildEvents and ForeverGuildEvents[guildKey]
+        and GetTime() - (addon.identityMigratedAt or -120) >= 60 then
+        addon.identityMigratedAt = GetTime()
+        local done, result = pcall(ident.migrateEvents, ForeverGuildEvents[guildKey], serverNow(), guildKey)
+        if done then
+            diagnose("INFO", "identity", ("Event migration: %d members resolved, %d pending"):format(result.members + result.owners, result.pending))
+        else
+            diagnose("ERROR", "identity", result)
+        end
     end
 end
 
@@ -1737,6 +1764,15 @@ local function showDiagnostics()
     for _, entry in ipairs(ForeverGuildDiagnostics or {}) do
         lines[#lines + 1] = ("%s [%s] %s: %s"):format(date("%Y-%m-%d %H:%M:%S", entry.at),
             entry.level, entry.area, entry.detail)
+    end
+    do
+        local ok, identityLines = pcall(addon.identity.diagnosticLines,
+            function(t) return t and date("%Y-%m-%d %H:%M:%S", t) or "-" end, player)
+        if ok then
+            for _, line in ipairs(identityLines) do lines[#lines + 1] = (tostring(line):gsub("|", "/")) end
+        else
+            lines[#lines + 1] = "Identity section failed: " .. tostring(identityLines)
+        end
     end
     if addon.eventsUI and addon.eventsUI.diagnosticLines then
         local ok, eventLines = pcall(addon.eventsUI.diagnosticLines, addon.eventContext(), addonVersion)
@@ -3189,9 +3225,10 @@ function addon.partnerTick()
         end
     end
     for _, ev in pairs(addon.events.all(guildKey)) do
-        if not ev.stub and ev.partners and addon.events.active(ev, now) and roster[ev.owner]
+        local ownerKey = addon.memberRosterKey(ev.owner)
+        if not ev.stub and ev.partners and addon.events.active(ev, now) and ownerKey and roster[ownerKey]
             and not addon.boardRights.hidden(guildKey, "G", ev.owner, ev.token) then
-            own[#own + 1] = { owner = ev.owner, token = ev.token, ends = ev.starts, closed = ev.status ~= "open",
+            own[#own + 1] = { owner = ownerKey, token = ev.token, ends = ev.starts, closed = ev.status ~= "open",
                 activity = ev.dungeon, title = ev.title }
         end
     end
@@ -3314,8 +3351,22 @@ end
 -- own character); the same character may be reported with or without surname.
 function addon.eventMemberKey(name)
     if type(name) ~= "string" or name == "" then return name end
-    if addon.events.same(name, player) then return player end
+    local guid = addon.identity.guidOf(name)
+    if guid then return guid end
+    if addon.events.same(name, player) then return addon.identity.selfId(player) end
     return roleMemberKey(name)
+end
+
+-- Roster key (ForeverGuild's name based key) of a GUID or any spelling, nil if unknown.
+function addon.memberRosterKey(value)
+    if value == nil then return nil end
+    local key = addon.identity.rosterKey(value)
+    if key and (key == player or roster[key]) then return key end
+    if addon.identity.isGUID(value) then
+        return value == addon.identity.selfGUID and player or nil
+    end
+    key = roleMemberKey(value)
+    return (key == player or roster[key]) and key or nil
 end
 
 local function receiveOrderMessage(sender, message)
@@ -3378,13 +3429,39 @@ local function receiveOrderMessage(sender, message)
     end
     if not destination and boardPacket:sub(1, 1) == "E" and boardPacket:sub(3, 3) ~= ":" then
         local ectx = addon.eventContext()
-        local changed, notes = addon.events.receive(guildKey, key, boardPacket, { player = player, now = orderClock(),
-            canPost = function(who) return addon.boardCan("group", addon.eventMemberKey(who)) and true or false end,
+        local ident = addon.identity
+        -- The sender is the name reported by the server; its GUID comes from the guild's
+        -- member data. GUIDs inside packets are only trusted when they match it.
+        local senderId = key
+        if ident.ready() then
+            senderId = ident.sender(sender) or ident.sender(key)
+            if not senderId then
+                ident.reject("sender not in guild member data", sender, boardPacket:sub(1, 2), orderClock())
+                addon.eventRetry.keep(sender, boardPacket, "sender identity not confirmed yet")
+                return
+            end
+        end
+        local changed, notes = addon.events.receive(guildKey, senderId, boardPacket, {
+            player = ident.selfId(player), now = orderClock(),
+            canPost = function(who)
+                local rosterKey = addon.memberRosterKey(who)
+                return rosterKey ~= nil and addon.boardCan("group", rosterKey) and true or false
+            end,
             canon = addon.eventMemberKey,
-            isMember = function(who) return roster[addon.eventMemberKey(who)] ~= nil or addon.eventMemberKey(who) == player end })
+            isOnline = function(who)
+                local entry = ident.member(who)
+                if entry and entry.online ~= nil then return entry.online == true end
+                local rosterKey = addon.memberRosterKey(who)
+                return rosterKey ~= nil and roster[rosterKey] ~= nil and roster[rosterKey].online == true
+            end,
+            isMember = function(who)
+                if ident.ready() then return ident.isMember(who) or ident.guidOf(who) == ident.selfGUID end
+                return addon.memberRosterKey(who) ~= nil
+            end })
         if changed then addon.eventsUI.received(ectx, notes)
-        elseif addon.events.lastReject == "organizer not in guild" then
-            addon.eventRetry.keep(sender, boardPacket, "organizer not in roster yet")
+        elseif addon.events.lastReject == "organizer not in guild" or addon.events.lastReject == "member not in guild" then
+            ident.reject(addon.events.lastReject, sender, boardPacket:sub(1, 2), orderClock())
+            addon.eventRetry.keep(sender, boardPacket, addon.events.lastReject .. " (checked again)")
         end
         return
     end
@@ -4484,8 +4561,15 @@ function addon.eventContext()
     if addon.eventCtx then return addon.eventCtx end
     local market = addon.marketContext()
     local ctx = {}
-    local function member(name) return name and (roster[name] or roster[fullName(name)] or roster[addon.eventMemberKey(name)]) end
-    ctx.player = function() return player end
+    -- Members are addressed by GUID (Identity.lua); names only for display and game APIs.
+    local function member(name)
+        if not name then return nil end
+        local key = addon.memberRosterKey(name)
+        if key then return roster[key] or (key == player and roster[player]) or nil end
+        if addon.identity.isGUID(name) then return nil end
+        return roster[name] or roster[fullName(name)]
+    end
+    ctx.player = function() return addon.identity.selfId(player) end
     ctx.version = addonVersion
     ctx.guild = function() return guildKey end
     ctx.clock = orderClock
@@ -4495,12 +4579,17 @@ function addon.eventContext()
     ctx.moderate = function(ev) addon.boardModerate("G", ev.owner, ev.token) end
     ctx.hidden = function(ev) return guildKey ~= nil and addon.boardRights.hidden(guildKey, "G", ev.owner, ev.token) ~= nil end
     ctx.member = member
-    ctx.isMember = function(name) return name == player or member(name) ~= nil or not next(roster) end
+    ctx.isMember = function(name)
+        if addon.events.same(name, ctx.player()) then return true end
+        if addon.identity.ready() then return addon.identity.isMember(name) end
+        return member(name) ~= nil or not next(roster)
+    end
     ctx.isOnline = function(name) local entry = member(name); return entry ~= nil and entry.online == true end
     -- Posting right of an event's organizer, from this client's current rights data.
     ctx.ownerMayPost = function(name)
         if not next(roster) then return true end
-        return addon.boardCan("group", addon.eventMemberKey(name)) and true or false
+        local key = addon.memberRosterKey(name)
+        return key ~= nil and addon.boardCan("group", key) and true or false
     end
     ctx.refreshMain = function() if activeTab == "roster" or activeTab == "board" then queueRefresh() end end
     -- Faction names in this client's language (the event only carries the faction ID).
@@ -4515,14 +4604,22 @@ function addon.eventContext()
             if ok and type(name) == "string" and name ~= "" then return name end
         end
     end
-    ctx.displayName = market.displayName
-    ctx.whisper = market.whisper
+    ctx.displayName = function(name)
+        local entry = member(name)
+        if entry and entry.displayName then return entry.displayName end
+        return addon.identity.nameOf(name) or "–"
+    end
+    ctx.whisper = function(name)
+        local entry = member(name)
+        local target = entry and entry.target or (not addon.identity.isGUID(name) and name) or addon.identity.nameOf(name)
+        if ChatFrame_SendTell and target then ChatFrame_SendTell(target) end
+    end
     ctx.canInvite = function() return (C_PartyInfo and C_PartyInfo.InviteUnit or InviteUnit) ~= nil end
     -- Inviting always needs the organizer's click; nothing is sent in the background.
     ctx.invite = function(name)
         local invite = C_PartyInfo and C_PartyInfo.InviteUnit or InviteUnit
         local entry = member(name)
-        if invite and entry and entry.online then invite(entry.target or name) end
+        if invite and entry and entry.online and entry.target then invite(entry.target) end
     end
     ctx.send = function(packet) return broadcastOrder(packet) end
     ctx.lower = utf8Lower
@@ -4536,12 +4633,13 @@ function addon.eventContext()
     end
     ctx.resolveName = function(name)
         if not name or name == "" then return end
-        if roster[name] then return name end
+        local function id(key) return addon.identity.guidOfRosterKey(key) or key end
+        if roster[name] then return id(name) end
         local full = fullName(name)
-        if roster[full] then return full end
+        if roster[full] then return id(full) end
         local wanted = utf8Lower(name)
         for key, entry in pairs(roster) do
-            if utf8Lower(entry.displayName or "") == wanted or utf8Lower(key) == wanted then return key end
+            if utf8Lower(entry.displayName or "") == wanted or utf8Lower(key) == wanted then return id(key) end
         end
     end
     ctx.roleControl = function(parent, index, x, y) return roleControl(parent, roles[index], x, y) end
@@ -4608,13 +4706,14 @@ function addon.eventContext()
     ctx.members = function()
         local result = {}
         for key, entry in pairs(roster) do
-            result[#result + 1] = { name = key, displayName = entry.displayName or key, class = entry.class,
-                level = entry.level, online = entry.online == true }
+            result[#result + 1] = { name = addon.identity.guidOfRosterKey(key) or key, displayName = entry.displayName or key,
+                class = entry.class, level = entry.level, online = entry.online == true }
         end
         return result
     end
     -- Opens the member in the guild overview (profile with professions and roles).
     ctx.showMember = function(name)
+        name = addon.memberRosterKey(name) or name
         if uiInCombat() or not roster[name] then return end
         if not window or not window:IsShown() then toggle() end
         if not window then return end
@@ -4729,13 +4828,16 @@ local function initializePlayer()
     ForeverGuildDiscoveredRecipes = ForeverGuildDiscoveredRecipes or {}
     ForeverGuildEventSync = type(ForeverGuildEventSync) == "table" and ForeverGuildEventSync or {}
     addon.events.attach(ForeverGuildEventSync)
+    ForeverGuildIdentity = type(ForeverGuildIdentity) == "table" and ForeverGuildIdentity or {}
+    addon.identity.attach(ForeverGuildIdentity)
     -- Realm of this client for the name parser ("" on WoW Forever: no realm names there).
     addon.events.localRealm = (GetNormalizedRealmName and GetNormalizedRealmName()) or ""
-    addon.events.lower = utf8Lower
-    addon.events.resolve = function(name)
-        local key = roleMemberKey(name)
-        if key == player or roster[key] then return key end
-    end
+    addon.identity.localRealm = addon.events.localRealm
+    addon.events.lower, addon.identity.lower = utf8Lower, utf8Lower
+    -- Character identity is the Blizzard GUID; names are resolved through the guild's member data.
+    addon.events.resolve = addon.identity.guidOf
+    addon.events.nameOf = function(id) return addon.identity.nameOf(id) end
+    addon.identity.selfGUID = UnitGUID and UnitGUID("player") or nil
     player = fullName(UnitFullName("player"))
     registered = registerMessagePrefix(prefix)
     roleChannel = registerMessagePrefix(rolePrefix)

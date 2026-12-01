@@ -1,4 +1,4 @@
-ForeverGuild 0.9.68 · WoW Forever 1.60.1
+ForeverGuild 0.9.69 · WoW Forever 1.60.1
 
 Installation
 1. Den Ordner ForeverGuild aus der ZIP nach Interface/AddOns kopieren.
@@ -274,6 +274,19 @@ seltener nach (bis alle 10 Minuten), und „Spieler nicht online“-Meldungen
 dafür werden ausgeblendet. Lange stumme Partnerschaften gelten als inaktiv.
 Alle Gildenmitglieder sehen die Partnergilden. Bei einem anderen Realm
 weist das Fenster darauf hin, dass dies nur bei verbundenen Realms klappt.
+
+Neu in 0.9.69
+Gilden und Charaktere werden über die Kennungen von Blizzard erkannt
+(Gilden-Club-ID, Charakter-GUID). Namen dienen nur noch der Anzeige.
+Neue Events tragen die GUID des Organisators; bestehende Events,
+Anmeldungen und Rollen bleiben erhalten und werden automatisch
+zugeordnet. Neue Events sind erst ab 0.9.69 sichtbar – bitte die
+ganze Gilde aktualisieren. Der Diagnoseexport enthält einen Abschnitt
+„Identity“.
+Neue Events erscheinen nur noch als eine Zeile im eigenen Chat (mit
+anklickbarem Eventnamen), nicht mehr als Pop-up. Die Erinnerung 15
+Minuten vor Beginn bekommen nur der Organisator und bestätigte
+Teilnehmer. Einstellungen unter Benachrichtigungen → Gruppen & Events.
 
 Neu in 0.9.68
 Events kommen auf WoW Forever jetzt bei allen Gildenmitgliedern an:

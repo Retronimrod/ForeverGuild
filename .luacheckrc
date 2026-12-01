@@ -31,6 +31,11 @@ read_globals = {
     -- Event sync 0.9.67: faction name by ID in the client's language (guarded, as in
     -- ForeverDungeonJournal/CraftersJournal on WoW Forever).
     "GetFactionInfoByID",
+    -- Identity 0.9.69: Blizzard guild club and character GUIDs (confirmed in the Forever client:
+    -- C_Club.GetGuildClubId, C_Club.GetMemberInfoForSelf, UnitGUID; others guarded).
+    "C_Club", "UnitGUID",
+    -- Clickable "addon:" chat links (EventRegistry "SetItemRef", as used by ForeverAuras on Forever).
+    "EventRegistry",
     -- Guild bank 0.9.66 display (guarded).
     "BreakUpLargeNumbers", "IsModifiedClick", "MenuUtil", "SendChatMessage", "hooksecurefunc", "tinsert",
 }
@@ -43,7 +48,7 @@ globals = {
     "ForeverGuildLog", "ForeverGuildOrderRelays", "ForeverGuildOrderSequence",
     "ForeverGuildOrders", "ForeverGuildOwnRoles", "ForeverGuildRoleRecords",
     "ForeverGuildRoles", "ForeverGuildSettings", "ForeverGuildSetupShown",
-    "ForeverGuildEvents", "ForeverGuildEventSync", "SLASH_FOREVERGUILD1",
+    "ForeverGuildEvents", "ForeverGuildEventSync", "ForeverGuildIdentity", "SLASH_FOREVERGUILD1",
 }
 
 -- Rezeptkataloge: generierte Datentabellen, lange Zeilen sind hier kein Stilproblem.

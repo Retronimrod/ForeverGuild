@@ -180,8 +180,11 @@ end
 -- ForeverGuild.lua at login (nil = unknown: the part after the hyphen is a realm).
 events.localRealm = nil
 events.lower = string.lower
--- Optional resolver (ForeverGuild.lua): maps a spelling to the unique guild roster key, or nil.
+-- Optional resolver (ForeverGuild.lua, Identity.lua): maps a GUID or any spelling of a
+-- member's name to the character GUID, or nil when that is not unique.
 events.resolve = nil
+-- Optional display name of an identity (GUID), sent along with own events.
+events.nameOf = nil
 
 local function trim(value) return (value:gsub("^%s+", ""):gsub("%s+$", "")) end
 
@@ -235,6 +238,11 @@ end
 function events.same(a, b)
     if a == nil or b == nil then return false end
     if a == b then return true end
+    -- Blizzard identities first: both sides known as GUID (Identity.lua) decide alone.
+    if events.resolve then
+        local x, y = events.resolve(a), events.resolve(b)
+        if x and y then return x == y end
+    end
     local p, q = events.parseName(a), events.parseName(b)
     if not p or not q then return false end
     local lower = events.lower
@@ -468,7 +476,8 @@ function events.create(guild, owner, fields, now, repeatEvery, repeatCount)
     local store = events.store(guild)
     local token = events.token(now)
     local ev = { owner = owner, token = token, rev = 1, lootRev = fields.loot and 1 or 0, status = "open",
-        signups = {}, decisions = {}, created = now, coorg = fields.coorg }
+        signups = {}, decisions = {}, created = now, coorg = fields.coorg,
+        ownerName = events.nameOf and events.nameOf(owner) or nil }
     apply(ev, fields)
     if repeatEvery and repeatCount and repeatCount > 1 and fields.mode == "plan" then
         repeatCount = math.min(repeatCount, events.SERIES_MAX)
@@ -487,7 +496,7 @@ function events.extendSeries(guild, owner, now)
     local store = events.store(guild)
     local created = {}
     for sid, series in pairs(store.series) do
-        if series.owner == owner and series.created < series.total and not series.stopped then
+        if events.same(series.owner, owner) and series.created < series.total and not series.stopped then
             local future = 0
             for _, ev in pairs(store.events) do
                 if ev.series and ev.series.sid == sid and ev.starts > now and ev.status ~= "cancelled" then future = future + 1 end
@@ -504,6 +513,7 @@ function events.extendSeries(guild, owner, now)
                     local token = events.token(now)
                     local ev = { owner = owner, token = token, rev = 1, lootRev = fields.loot and 1 or 0, status = "open",
                         signups = {}, decisions = {}, created = now, coorg = fields.coorg,
+                        ownerName = events.nameOf and events.nameOf(owner) or nil,
                         series = { sid = sid, index = index, total = series.total, every = series.every } }
                     apply(ev, fields)
                     ev.dirty, ev.nextShare = true, 0
@@ -561,7 +571,7 @@ function events.seriesMembers(guild, ev, fromHere)
     local list = {}
     if not ev.series then return { ev } end
     for _, other in pairs(events.all(guild)) do
-        if other.owner == ev.owner and other.series and other.series.sid == ev.series.sid
+        if events.same(other.owner, ev.owner) and other.series and other.series.sid == ev.series.sid
             and (not fromHere or other.series.index >= ev.series.index) then
             list[#list + 1] = other
         end
@@ -760,7 +770,7 @@ function events.packets(ev)
         table.concat({ "EH", id, ev.cat, ev.mode, ev.status, opt(ev.starts), opt(ev.duration), opt(ev.deadline),
             opt(ev.expires), opt(ev.minLevel), opt(ev.maxLevel), ev.model, slots.T, slots.H, slots.D, opt(ev.size),
             ev.ownerRole or "", flagString(ev), opt(ev.dungeon), ev.goal or "", opt(ev.runs), series, mask,
-            ev.lootRev or 0 }, "~"),
+            ev.lootRev or 0, events.clean(ev.ownerName or "", 48) }, "~"),
         table.concat({ "ET", id, ev.title, ev.place or "" }, "~"),
     }
     for _, packet in ipairs(texts) do list[#list + 1] = packet end
@@ -951,6 +961,9 @@ function receivePacket(guild, sender, packet, ctx)
             local base = relayed and 4 or 3
             local member = relayed and canon(f[4] or "") or sender
             if relayed and (member == "" or #member > 60 or member:find("[~;|%c]")) then return reject("member name") end
+            if relayed and ctx.isMember and not ctx.isMember(member) then return reject("member not in guild") end
+            -- An online member shares the own sign-up; forwarding is only for offline members.
+            if relayed and ctx.isOnline and ctx.isOnline(member) then return reject("forwarding refused: member is online") end
             local rev, state, role, alt = num(f[base + 1]), f[base + 2], emptyNil(f[base + 3]), f[base + 4] or ""
             local at, lootAck, note = num(f[base + 5]), num(f[base + 6]), f[base + 7] or ""
             if events.same(member, owner) then return reject("organizer cannot sign up") end
@@ -980,6 +993,7 @@ function receivePacket(guild, sender, packet, ctx)
         if role and not role:match("^[THD]$") then return reject("role") end
         local authorized = (not ev.stub and events.mayManage(ev, sender)) or (ev.stub and fromOwner)
         local old = ev.decisions[member]
+        if not authorized and ctx.isOnline and ctx.isOnline(owner) then return reject("forwarding refused: organizer is online") end
         if authorized then
             if old and old.drev >= drev and not old.via then return duplicate() end
         else
@@ -1023,6 +1037,8 @@ function receivePacket(guild, sender, packet, ctx)
             end
         end
         if ctx.isMember and not ctx.isMember(owner) then return reject("organizer not in guild") end
+        -- Forwarded data only while the organizer is offline; an online organizer answers himself.
+        if not authorized and ctx.isOnline and ctx.isOnline(owner) then return reject("forwarding refused: organizer is online") end
         local cat, mode, status = f[5], f[6], f[7]
         if not events.byCategory[cat] then return reject("unknown category " .. tostring(cat)) end
         if (mode ~= "now" and mode ~= "plan") or not validStatus[status] then return reject("mode/status") end
@@ -1056,6 +1072,9 @@ function receivePacket(guild, sender, packet, ctx)
         for key, value in pairs(fields) do if key ~= "title" then ev[key] = value end end
         if fresh then ev.title = ev.title or "" end
         ev.status, ev.rev, ev.series, ev.lootRev, ev.mask = status, rev, series, lootRev, mask
+        -- Display name only (never used for identity); taken from the organizer's own packets.
+        local ownerName = events.clean(f[27] or "", 48)
+        if ownerName ~= "" and (fromOwner or not ev.ownerName) then ev.ownerName = ownerName end
         ev.created = ev.created or created
         ev.received = now
         ev.via = not authorized and sender or nil
@@ -1092,6 +1111,7 @@ function receivePacket(guild, sender, packet, ctx)
     for _, part in ipairs(PART_KINDS) do if part == kind then known = true end end
     if not known then return reject("unknown packet " .. tostring(kind)) end
     markHeard(id, now, nil, kind)
+    if not authorized and ctx.isOnline and ctx.isOnline(owner) then return reject("forwarding refused: organizer is online") end
     if not ev then
         if own then return reject("own event unknown here") end
         if ctx.isMember and not ctx.isMember(owner) then return reject("organizer not in guild") end
@@ -1618,6 +1638,36 @@ function events.dueReminders(guild, player, now, offsets)
             end
         end
     end
+    return list
+end
+
+-- Binding participation of a character (GUID or any spelling): the organizer, who always
+-- takes part, or a confirmed participant. Tentative, pending, waitlisted, withdrawn and
+-- declined sign-ups are not binding.
+function events.bindingParticipant(ev, player)
+    if not ev or ev.stub or not player then return false end
+    if events.same(ev.owner, player) then return true end
+    for _, entry in ipairs(events.roster(ev).entries) do
+        if events.same(entry.name, player) then return entry.status == "confirmed" end
+    end
+    return false
+end
+
+-- Start reminders (default 15 minutes before) for binding participants. The key contains
+-- the event, its start time and the character, so a moved event is reminded again, every
+-- character at most once per start time, and a reload never repeats it (events.once).
+events.REMIND_BEFORE = 15 * 60
+function events.dueStartReminders(guild, player, now, lead)
+    lead = lead or events.REMIND_BEFORE
+    local list = {}
+    for id, ev in pairs(events.all(guild)) do
+        if not ev.stub and ev.mode == "plan" and (ev.status == "open" or ev.status == "closed")
+            and now >= ev.starts - lead and now < ev.starts and events.bindingParticipant(ev, player) then
+            list[#list + 1] = { ev = ev, id = id, seconds = ev.starts - now,
+                key = ("start:%s:%.0f:%s"):format(id, ev.starts, tostring(player)) }
+        end
+    end
+    table.sort(list, function(a, b) return a.ev.starts < b.ev.starts end)
     return list
 end
 
