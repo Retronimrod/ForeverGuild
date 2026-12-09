@@ -11,6 +11,9 @@ exclude_files = {
 
 -- Blizzard-WoW-API und Lua-Erweiterungen, die dieses Addon lesend verwendet.
 read_globals = {
+    -- Blizzard calendar integration (0.9.72)
+    "C_Calendar", "C_DateAndTime", "CalendarFrame", "Calendar_LoadUI", "ToggleCalendar", "DEFAULT_CHAT_FRAME", "ShowUIPanel", "CLASS_SORT_ORDER",
+    "LOCALIZED_CLASS_NAMES_MALE", "FauxScrollFrame_GetOffset", "FauxScrollFrame_OnVerticalScroll", "FauxScrollFrame_Update",
     "C_AddOns", "C_ChatInfo", "C_GuildInfo", "C_Item", "C_PartyInfo",
     "C_PlayerInteractionManager", "C_Spell", "C_SpellBook", "C_Timer", "C_TradeSkillUI",
     "ChatFontNormal", "ChatFrame_SendTell", "CreateColor", "CreateFrame", "Enum",

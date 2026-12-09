@@ -20,11 +20,11 @@ local ART_ASPECT = { DungeonHall = 4, BlackrockHall = 4, GuildHall = 2, GuildPro
 
 local STATUS_LABELS = {
     confirmed = "Confirmed", tentative = "Tentative", attended = "Attended", signed = "Signed up",
-    waitlist = "Waitlist", noshow = "Did not show up", rejected = "Declined", out = "Withdrawn",
+    waitlist = "Waitlist", noshow = "Did not show up", rejected = "Declined", out = "Withdrawn", duplicate = "Also signed up",
 }
 local STATUS_COLORS = {
     confirmed = GREEN, tentative = { .95, .80, .45 }, attended = GREEN, signed = { .89, .73, .42 },
-    waitlist = { .61, .78, .90 }, noshow = RED, rejected = RED, out = MUTED,
+    waitlist = { .61, .78, .90 }, noshow = RED, rejected = RED, out = MUTED, duplicate = { .95, .60, .30 },
 }
 local STATE_LABELS = {
     open = "Sign-up open", closed = "Sign-up closed", full = "Group complete", ready = "Ready to start",
@@ -300,8 +300,19 @@ end
 function UI.myStatus(ctx, ev)
     local me = ctx.player()
     if events.same(ev.owner, me) then return "organizer" end
-    for _, entry in ipairs(ev.rosterCache and ev.rosterCache.entries or {}) do
+    local entries = ev.rosterCache and ev.rosterCache.entries or {}
+    for _, entry in ipairs(entries) do
         if events.same(entry.name, me) then return entry.status, entry end
+    end
+    -- Not signed up with this character: the sign-up of another character of the same player counts (one per player).
+    if events.sameplayer then
+        local found
+        for _, entry in ipairs(entries) do
+            if entry.status ~= "out" and events.sameplayer(entry.name, me) and (not found or (found.duplicate and not entry.duplicate)) then
+                found = entry
+            end
+        end
+        if found then return found.status, found, true end
     end
 end
 
@@ -677,7 +688,9 @@ function UI.tick(ctx)
     if not sessionAsked then
         sessionAsked = true
         if not events.session.sync.requestAt then UI.requestSync(ctx, false) end
+        if UI.calendar then UI.calendar.init(ctx) end
     end
+    if UI.calendar then UI.calendar.auto(ctx) end
     for _, ev in pairs(events.all(guild)) do
         if not ev.stub and events.mayManage(ev, me) and events.active(ev, now) then
             local changed = events.reconcile(ev, now)
@@ -903,14 +916,31 @@ function UI.sendEvent(ctx, ev)
     UI.refresh()
 end
 
-function UI.sendSignup(ctx, ev, signup)
-    if ctx.send(events.signupPacket(ev, signup)) then signup.nextShare = ctx.clock() + events.SIGNUP_SHARE_EVERY end
+-- Announces a sign-up. member: the character it belongs to (default: the logged in one). A character that is not the
+-- logged in one is announced with its name (EU, accepted as the player's own entry where the player shared the link
+-- between the characters); the native calendar is never touched for it - the character itself signs up there.
+function UI.sendSignup(ctx, ev, signup, member)
+    local me = ctx.player()
+    if member and not events.same(member, me) then
+        if ctx.send(events.relaySignupPacket(ev, member, signup)) then signup.nextShare = ctx.clock() + events.SIGNUP_SHARE_EVERY end
+    else
+        if ctx.send(events.signupPacket(ev, signup)) then signup.nextShare = ctx.clock() + events.SIGNUP_SHARE_EVERY end
+        if UI.calendar then UI.calendar.afterSignup(ctx, ev, signup) end
+    end
     UI.refresh()
+end
+
+-- Announces the result of events.signUp: the new sign-up and the ones of the player's other characters it replaced.
+function UI.sendSignupResult(ctx, ev, member, signup, released)
+    UI.sendSignup(ctx, ev, signup, member)
+    for _, key in ipairs(released or {}) do UI.sendSignup(ctx, ev, ev.signups[key], key) end
 end
 
 function UI.decide(ctx, ev, member, code, role)
     local decision = events.decide(ev, member, code, role, ctx.clock())
+    if decision then decision.manual = true end        -- planned by the organizer by hand (0.9.89: may be passed on to the calendar entry)
     if decision and ctx.send(events.decisionPacket(ev, member, decision)) then decision.pending = nil end
+    if decision and UI.calendar and UI.calendar.afterDecision then UI.calendar.afterDecision(ctx, ev) end
     UI.refresh()
 end
 
@@ -1192,6 +1222,7 @@ function UI.fillCard(card, ev, ctx, selected)
         and (not status or status == "out")
     card.signup:SetShown(canSign)
     card.signup:SetEnabled(ctx.ready())
+    if UI.calendar then UI.calendar.fillCard(card, ev, ctx) end
 end
 
 -- Main view -------------------------------------------------------------------------------------------------
@@ -1273,6 +1304,7 @@ function UI.build(page, ctx)
     sync:SetScript("OnEnter", function(self) UI.syncTooltip(self, ctx) end)
     sync:SetScript("OnLeave", function() GameTooltip:Hide() end)
     view.sync = sync
+    if UI.calendar then UI.calendar.buildButton(view, ctx) end
 
     -- Filter bar ----------------------------------------------------------------------------------------------
     local filterBar = ctx.contrastPanel(view)
@@ -1662,6 +1694,7 @@ function UI.memberTooltip(ctx, owner, name, entry)
     GameTooltip:SetText(ctx.displayName(name), c[1], c[2], c[3])
     if member then
         GameTooltip:AddLine(L["Level %s · %s"]:format(member.level or "–", member.className or "–"), 1, .91, .74)
+        if ctx.mainLine then ctx.mainLine(GameTooltip, name) end
         GameTooltip:AddDoubleLine(L["Status"], member.online and L["Online"] or L["Offline"], 1, 1, 1,
             member.online and .45 or .62, member.online and .86 or .57, member.online and .45 or .5)
         if member.online and member.zone and member.zone ~= "" then GameTooltip:AddDoubleLine(L["Zone"], member.zone) end
@@ -1677,6 +1710,7 @@ function UI.memberTooltip(ctx, owner, name, entry)
         if not entry.synced and entry.status == "signed" then
             GameTooltip:AddLine(L["The organizer has not confirmed this sign-up yet."], 1, .75, .35, true)
         end
+        if UI.calendar then UI.calendar.memberTooltipLine(entry) end
     end
     GameTooltip:Show()
 end
@@ -1851,6 +1885,7 @@ function UI.fillDetail(detail, ev, ctx)
     end
     local placedStates = { confirmed = true, tentative = true, attended = true }
     local ownerEntry = { name = ev.owner, status = "confirmed", role = ev.ownerRole, synced = true }
+    local ownerIn = not ev.ownerOut
     if ev.kind ~= "partner" then
         heading(L["PARTICIPANTS"], counts.capacity and ("%d / %d"):format(counts.total, counts.capacity) or tostring(counts.total))
         if ev.slots then
@@ -1877,7 +1912,7 @@ function UI.fillDetail(detail, ev, ctx)
                 icon:EnableMouse(false)
                 y = y - 22
                 local placed = 0
-                if ev.ownerRole == role then memberLine(x, colWidth, ownerEntry); y = y - 20; placed = 1 end
+                if ev.ownerRole == role and ownerIn then memberLine(x, colWidth, ownerEntry); y = y - 20; placed = 1 end
                 for _, entry in ipairs(roster.entries) do
                     if placedStates[entry.status] and entry.role == role then memberLine(x, colWidth, entry); y = y - 20; placed = placed + 1 end
                 end
@@ -1887,8 +1922,7 @@ function UI.fillDetail(detail, ev, ctx)
             end
             y = side and lowest or y
         else
-            memberLine(4, width - 8, ownerEntry)
-            y = y - 20
+            if ownerIn then memberLine(4, width - 8, ownerEntry); y = y - 20 end
             for _, entry in ipairs(roster.entries) do
                 if placedStates[entry.status] then memberLine(4, width - 8, entry); y = y - 20 end
             end
@@ -1898,6 +1932,7 @@ function UI.fillDetail(detail, ev, ctx)
         end
         -- Further states only when somebody is in them.
         local groups = { { "signed", L["SIGNED UP – WAITING FOR CONFIRMATION"] }, { "waitlist", L["WAITLIST"] },
+            { "duplicate", L["ALSO SIGNED UP – SAME PLAYER"] },
             { "noshow", L["DID NOT SHOW UP"] }, { "rejected", L["DECLINED"] }, { "out", L["WITHDRAWN"] } }
         for _, group in ipairs(groups) do
             local first = true
@@ -1913,6 +1948,18 @@ function UI.fillDetail(detail, ev, ctx)
                     memberLine(4, width - 8, entry, suffix)
                     y = y - 20
                 end
+            end
+        end
+        -- Several characters of one player: nothing is deleted, the player (or the organizer) decides who takes part.
+        if (roster.counts.duplicates or 0) > 0 then
+            y = y - 4
+            paragraph(L["One player is signed up with several characters. Only one of them counts; nothing was removed. The player can choose the participating character under Change sign-up."], { .95, .60, .30 })
+            local native = false
+            for _, entry in ipairs(roster.entries) do
+                if (entry.duplicate or entry.hasDuplicates) and entry.decision and entry.decision.viaCalendar then native = true end
+            end
+            if native then
+                paragraph(L["Several of these characters answered in the Blizzard calendar. Native answers stay with their character: each one has to withdraw there itself."], MUTED)
             end
         end
         if ev.kind == "event" and ev.slots and events.mayManage(ev, ctx.player()) then
@@ -1974,6 +2021,10 @@ function UI.fillActions(detail, ev, ctx)
         end
     elseif ev.kind == "event" and events.mayManage(ev, me) and (state == "open" or state == "full" or state == "ready" or state == "closed") then
         add(L["Edit"], function() UI.openWizard(ctx, { edit = ev }) end, ctx.ready())
+        if UI.calendar then
+            add(L["Add participants"], function() UI.calendar.openParticipants(ctx, ev) end, ctx.ready())
+            add(L["Sync calendar"], function() UI.calendar.syncEvent(ctx, ev) end, ctx.ready() and UI.calendar.available())
+        end
     elseif ev.kind == "legacy" and not events.same(ev.owner, me) and state == "open" then
         add((status and status ~= "out") and L["Leave"] or L["Sign up"], function() ctx.legacyReply(ev) end, ctx.ready())
     end
@@ -1996,7 +2047,10 @@ function UI.cancelEvent(ctx, ev)
     local guild = ctx.guild()
     local function cancel(list)
         for _, other in ipairs(list) do
-            if events.setStatus(other, "cancelled", ctx.clock()) then events.flush(other, ctx.send, ctx.clock()) end
+            if events.setStatus(other, "cancelled", ctx.clock()) then
+                events.flush(other, ctx.send, ctx.clock())
+                if UI.calendar then UI.calendar.afterCancel(ctx, other) end
+            end
         end
         UI.refresh()
     end
@@ -2377,6 +2431,7 @@ function UI.registerSettings(S, ctx)
     option("notifyEvents", "counters", L["Counter at the bulletin board"],
         L["New events and open actions such as sign-ups to confirm. Each event counts once."])
     UI.defaults.counters = true
+    if UI.calendar then UI.calendar.registerSettings(S, ctx) end
 end
 
 -- Clickable event names in chat lines ("addon:" links, as used by ForeverAuras on WoW Forever).
@@ -2457,7 +2512,57 @@ function UI.menu(owner, title, entries, opts)
     local width = math.max(menu.title:GetStringWidth(), opts.subtitle and menu.subtitle:GetStringWidth() or 0) + 24
     local rowIndex, lineIndex = 0, 0
     for _, entry in ipairs(entries) do
-        if entry.divider then
+        if entry.header then
+            rowIndex = rowIndex + 1
+            local row = menu.rows[rowIndex]
+            if not row then
+                row = CreateFrame("Button", nil, menu)
+                row:SetHeight(22)
+                row.glow = row:CreateTexture(nil, "BACKGROUND")
+                row.glow:SetAllPoints()
+                row.glow:SetColorTexture(.95, .72, .28, .2)
+                row.glow:Hide()
+                row.icon = row:CreateTexture(nil, "ARTWORK")
+                row.icon:SetSize(16, 16)
+                row.icon:SetPoint("LEFT", 6, 0)
+                row.icon:SetTexCoord(.07, .93, .07, .93)
+                row.label = text(row, "GameFontHighlight")
+                row.label:SetPoint("LEFT", 28, 0)
+                row:SetScript("OnEnter", function(self)
+                    if not self.entry.disabled and not self.entry.header then self.glow:Show() end
+                    if self.entry.tooltip then
+                        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+                        GameTooltip:SetText(self.entry.text or self.entry.header)
+                        GameTooltip:AddLine(self.entry.tooltip, 1, 1, 1, true)
+                        GameTooltip:Show()
+                    end
+                end)
+                row:SetScript("OnLeave", function(self) self.glow:Hide(); GameTooltip:Hide() end)
+                row:SetScript("OnClick", function(self)
+                    if self.entry.disabled or self.entry.header then return end
+                    menu:Hide()
+                    if self.entry.submenu then
+                        UI.menu(nil, self.entry.text, self.entry.submenu)
+                    elseif self.entry.func then
+                        self.entry.func()
+                    end
+                end)
+                menu.rows[rowIndex] = row
+            end
+            row.entry = entry
+            row:ClearAllPoints()
+            row:SetPoint("TOPLEFT", 6, y)
+            row:SetPoint("RIGHT", menu, "RIGHT", -6, 0)
+            row.icon:Hide()
+            row.label:SetText(entry.header:upper())
+            row.label:ClearAllPoints()
+            row.label:SetPoint("LEFT", 6, 0)
+            color(row.label, GOLD)
+            row.glow:Hide()
+            row:Show()
+            width = math.max(width, row.label:GetStringWidth() + 30)
+            y = y - 20
+        elseif entry.divider then
             lineIndex = lineIndex + 1
             local line = menu.lines[lineIndex]
             if not line then
@@ -2488,7 +2593,7 @@ function UI.menu(owner, title, entries, opts)
                 row.label = text(row, "GameFontHighlight")
                 row.label:SetPoint("LEFT", 28, 0)
                 row:SetScript("OnEnter", function(self)
-                    if not self.entry.disabled then self.glow:Show() end
+                    if not self.entry.disabled and not self.entry.header then self.glow:Show() end
                     if self.entry.tooltip then
                         GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
                         GameTooltip:SetText(self.entry.text)
@@ -2498,9 +2603,13 @@ function UI.menu(owner, title, entries, opts)
                 end)
                 row:SetScript("OnLeave", function(self) self.glow:Hide(); GameTooltip:Hide() end)
                 row:SetScript("OnClick", function(self)
-                    if self.entry.disabled then return end
+                    if self.entry.disabled or self.entry.header then return end
                     menu:Hide()
-                    if self.entry.func then self.entry.func() end
+                    if self.entry.submenu then
+                        UI.menu(nil, self.entry.text, self.entry.submenu)
+                    elseif self.entry.func then
+                        self.entry.func()
+                    end
                 end)
                 menu.rows[rowIndex] = row
             end
@@ -2510,7 +2619,9 @@ function UI.menu(owner, title, entries, opts)
             row:SetPoint("RIGHT", menu, "RIGHT", -6, 0)
             row.icon:SetShown(entry.icon ~= nil)
             if entry.icon then row.icon:SetTexture(entry.icon) end
-            row.label:SetText(entry.text)
+            row.label:SetText(entry.submenu and (entry.text .. "  ›") or entry.text)
+            row.label:ClearAllPoints()
+            row.label:SetPoint("LEFT", 28, 0)
             if entry.disabled then color(row.label, MUTED)
             elseif entry.destructive then color(row.label, { 1, .42, .36 })
             else color(row.label, LIGHT) end
@@ -2606,6 +2717,10 @@ function UI.eventEntries(ctx, ev)
             add(L["Manage participants"], function() ctx.openEvent(ev.id) end, ICONS.people)
             if owner then add(L["Manage co-organizers"], function() UI.openWizard(ctx, { edit = ev, step = 3 }) end, ICONS.people) end
         end
+        if open and UI.calendar then
+            UI.calendar.eventEntries(ctx, ev, add, divider)
+            UI.calendar.ownerEntry(ctx, ev, add)
+        end
         divider()
         if ev.status == "open" and open then
             add(L["Close sign-up"], function() if events.setStatus(ev, "closed", now) then UI.sendEvent(ctx, ev) end end, ICONS.lock)
@@ -2661,7 +2776,10 @@ function UI.eventEntries(ctx, ev)
         add(L["Delete event"], function()
             UI.confirm(ctx, L["Delete event?"], active and L["DELETE_ACTIVE_CONFIRM"]:format(UI.titleOf(ev))
                 or L["The event is removed from this character only and does not come back through synchronization."], function()
-                if events.delete(guild, ev, me, ctx.clock(), ctx.send) then UI.refresh() end
+                if events.delete(guild, ev, me, ctx.clock(), ctx.send) then
+                    if UI.calendar then UI.calendar.afterCancel(ctx, ev) end
+                    UI.refresh()
+                end
             end, L["Delete"])
         end, ICONS.delete, { destructive = true, disabled = blocked,
             tooltip = blocked and L["Players have signed up. Cancel the event first so they are informed."] or nil })
@@ -2682,15 +2800,22 @@ end
 
 function UI.withdraw(ctx, ev)
     UI.confirm(ctx, L["Withdraw sign-up?"], L["The organizer is informed. You can sign up again later if places are free."], function()
-        local mine = events.signUp(ev, ctx.player(), { state = "out" }, ctx.clock())
-        if mine then UI.sendSignup(ctx, ev, mine) end
+        -- the character that is signed up (this one or another character of the player) withdraws
+        local active = events.signupsOfPlayer(ev, ctx.player())[1]
+        local member = active and active.member or ctx.player()
+        local mine = events.signUp(ev, ctx.player(), { state = "out", member = member }, ctx.clock())
+        if mine then UI.sendSignup(ctx, ev, mine, member) end
     end, L["Withdraw"])
 end
 
--- Actions for a participant row.
+-- Actions for a participant row, in four sections: participant management, role, organisation, player interactions.
+-- Management actions exist only for the organizer and co-organizers (events.mayManage); the receiving side checks the
+-- same right again for every synchronized decision (events.receive).
 function UI.memberEntries(ctx, ev, entry)
     local me = ctx.player()
     local manage = ev.kind == "event" and events.mayManage(ev, me)
+    local isOwner = events.same(entry.name, ev.owner)
+    local isSelf = events.same(entry.name, me)
     local member = ctx.member(entry.name)
     local online = member and member.online
     local list = {}
@@ -2699,42 +2824,83 @@ function UI.memberEntries(ctx, ev, entry)
         for key, value in pairs(extra or {}) do item[key] = value end
         list[#list + 1] = item
     end
-    add(L["Show character info"], function() ctx.showMember(entry.name) end, ICONS.details, { disabled = member == nil })
-    if not events.same(entry.name, me) then
-        add(L["Whisper"], function() ctx.whisper(entry.name) end, ICONS.whisper, { disabled = not online,
-            tooltip = not online and L["This player is offline."] or nil })
-        if manage then
-            add(L["Invite to group"], function() ctx.invite(entry.name) end, ICONS.invite, { disabled = not (online and ctx.canInvite()),
-                tooltip = L["Sends a normal group invitation; the player accepts it in the game."] })
-        end
+    local function section(title)
+        if #list > 0 then list[#list + 1] = { divider = true } end
+        list[#list + 1] = { header = title }
     end
-    if manage and not events.same(entry.name, ev.owner) and entry.status ~= "out" then
-        list[#list + 1] = { divider = true }
-        local placed = entry.status == "confirmed" or entry.status == "tentative" or entry.status == "attended"
+    local placed = entry.status == "confirmed" or entry.status == "tentative" or entry.status == "attended"
+    local manageable = manage and not isOwner and entry.status ~= "out"
+
+    if manageable then
+        section(L["Manage participant"])
+        local decisionCode = entry.decision and entry.decision.d or "C"
         if entry.status == "waitlist" then
-            add(L["Take from the waitlist"], function() UI.decide(ctx, ev, entry.name, "C", entry.role) end, ICONS.signup)
-        elseif not placed then
-            add(L["Confirm sign-up"], function() UI.decide(ctx, ev, entry.name, "C", entry.role) end, ICONS.signup)
+            add(L["Move to the core group"], function() UI.decide(ctx, ev, entry.name, "C", entry.role) end, ICONS.signup)
+        elseif entry.status == "signed" or entry.status == "rejected" or entry.status == "tentative" then
+            add(L["Confirm participant"], function() UI.decide(ctx, ev, entry.name, "C", entry.role) end, ICONS.signup)
+        end
+        if entry.status ~= "tentative" and entry.status ~= "rejected" and entry.status ~= "attended" and UI.calendar then
+            add(L["Set tentative"], function() UI.decide(ctx, ev, entry.name, "T", entry.role) end, ICONS.lock)
+        end
+        if entry.status ~= "waitlist" and entry.status ~= "attended" then
+            add(L["Move to waitlist"], function() UI.decide(ctx, ev, entry.name, "W", entry.role) end, ICONS.archive)
         end
         if entry.status ~= "rejected" and entry.status ~= "attended" then
             add(L["Decline sign-up"], function() UI.decide(ctx, ev, entry.name, "R", entry.role) end, ICONS.cancel)
-        end
-        if ev.slots then
-            for _, role in ipairs({ "T", "H", "D" }) do
-                if ev.slots[role] > 0 and role ~= entry.role then
-                    add(L["Change role to %s"]:format(L[ROLE_NAMES[role]]), function()
-                        UI.decide(ctx, ev, entry.name, placed and (entry.decision and entry.decision.d or "C") or "C", role)
-                    end, ICONS.people)
-                end
-            end
-        end
-        if entry.status ~= "waitlist" then
-            add(L["Move to waitlist"], function() UI.decide(ctx, ev, entry.name, "W", entry.role) end, ICONS.archive)
         end
         if ev.status == "started" or ev.stateCache == "expired" or ev.status == "done" then
             add(L["Confirm attendance"], function() UI.decide(ctx, ev, entry.name, "A", entry.role) end, ICONS.done)
             add(L["Mark as no-show"], function() UI.decide(ctx, ev, entry.name, "N", entry.role) end, ICONS.cancel)
         end
+        if ev.slots and entry.status ~= "rejected" then
+            section(L["Role"])
+            local roleItems = {}
+            for _, role in ipairs({ "T", "H", "D" }) do
+                if ev.slots[role] > 0 and role ~= entry.role then
+                    roleItems[#roleItems + 1] = { text = L[ROLE_NAMES[role]], icon = ICONS.people, func = function()
+                        UI.decide(ctx, ev, entry.name, placed and decisionCode or "C", role)
+                    end }
+                end
+            end
+            if #roleItems > 0 then
+                add(L["Change role"], nil, ICONS.people, { submenu = roleItems })
+            else
+                add(L["Change role"], nil, ICONS.people, { disabled = true, tooltip = L["No other role has places in this event."] })
+            end
+        end
+        if UI.calendar and UI.calendar.memberEntries then
+            local organisation = {}
+            UI.calendar.memberEntries(ctx, ev, entry, function(textValue, func, icon, extra)
+                local item = { text = textValue, func = func, icon = icon }
+                for key, value in pairs(extra or {}) do item[key] = value end
+                organisation[#organisation + 1] = item
+            end, function() end)
+            if #organisation > 0 then
+                section(L["Organization"])
+                for _, item in ipairs(organisation) do list[#list + 1] = item end
+            end
+        end
+    end
+
+    section(L["Player"])
+    add(L["Show character info"], function() ctx.showMember(entry.name) end, ICONS.details, { disabled = member == nil })
+    if not isSelf then
+        add(L["Whisper"], function() ctx.whisper(entry.name) end, ICONS.whisper, { disabled = not online,
+            tooltip = not online and L["This player is offline."] or nil })
+        add(L["Invite to group"], function() ctx.invite(entry.name) end, ICONS.invite, { disabled = not (online and ctx.canInvite()),
+            tooltip = L["Sends a normal group invitation; the player accepts it in the game."] })
+        if ctx.isFriend then
+            local friend = ctx.isFriend(entry.name)
+            add(friend and L["Already on your friends list"] or L["Add friend"], function() ctx.addFriend(entry.name) end, ICONS.people,
+                { disabled = friend or member == nil or not ctx.canAddFriend() })
+        end
+    end
+    if ctx.hasProfessions then
+        add(L["View professions"], function() ctx.showProfessions(entry.name) end, ICONS.details,
+            { disabled = not ctx.hasProfessions(entry.name), tooltip = L["No profession data from this character yet."] })
+    end
+
+    if manageable then
         list[#list + 1] = { divider = true }
         add(L["Remove participant"], function()
             UI.confirm(ctx, L["Remove participant?"], L["%s is removed from the event and informed."]:format(ctx.displayName(entry.name)),

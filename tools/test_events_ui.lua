@@ -62,7 +62,7 @@ end
 
 local addon = {}
 for _, file in ipairs({ "Locale.lua", "ItemStats.lua", "RecipeFinder.lua", "GroupActivities.lua", "BoardNotes.lua",
-    "Events.lua", "EventsUI.lua", "EventWizard.lua", "Settings.lua" }) do
+    "Events.lua", "EventCalendar.lua", "EventsUI.lua", "EventWizard.lua", "EventCalendarUI.lua", "Settings.lua" }) do
     assert(loadfile("ForeverGuild/" .. file))("ForeverGuild", addon)
 end
 local E, UI = addon.events, addon.eventsUI
@@ -118,6 +118,8 @@ local ctx = {
         return list
     end,
     showMember = function() end,
+    hasProfessions = function() return true end, showProfessions = function() end,
+    isFriend = function() return false end, canAddFriend = function() return true end, addFriend = function() end,
     boardTab = function() return nil end, openEvent = function(id) UI.select(id) end,
 }
 
@@ -675,6 +677,298 @@ check("sync button shows the running sync (status dot)", view.sync.dot:IsShown()
 local okLines, lines = pcall(UI.diagnosticLines, ctx, "0.9.67")
 check("diagnostic section", okLines and table.concat(lines, "\n"):find("== Event sync ==", 1, true) ~= nil, lines)
 check("diagnostics list the event", okLines and table.concat(lines, "\n"):find(repEv.token, 1, true) ~= nil)
+
+-- Blizzard calendar integration (0.9.72): interface parts with an emulated calendar-less client -------------------------
+do
+    local CU, cal = UI.calendar, addon.eventCalendar
+    check("calendar: sync button next to the sync icon", view.calendarSync ~= nil)
+    ctx.member = function(name) return roster[name] end
+    ctx.members = function()
+        local list = {}
+        for name, entry in pairs(roster) do list[#list + 1] = { name = name, displayName = entry.displayName, class = entry.class,
+            level = entry.level, online = entry.online, roles = name == "Bert-Realm" and "T" or "D", spec = "Spec" } end
+        return list
+    end
+    _G.FauxScrollFrame_Update, _G.FauxScrollFrame_GetOffset, _G.FauxScrollFrame_OnVerticalScroll = function() end, function() return 0 end, function() end
+    _G.CLASS_SORT_ORDER, _G.LOCALIZED_CLASS_NAMES_MALE = { "MAGE", "PRIEST", "WARRIOR" }, { MAGE = "Magier", PRIEST = "Priester", WARRIOR = "Krieger" }
+    local oldCalendar = _G.C_Calendar
+    _G.C_Calendar = nil
+    check("calendar: without the API the integration reports it instead of failing", select(1, CU.available()) == false)
+    check("calendar: sync dialog opens without the API", pcall(CU.openDialog, ctx))
+    check("calendar: dialog shows the reason", CU.dialog.notice:GetText() == addon.L["The calendar of this client does not offer the functions needed."])
+    -- own event with participants entered by the organizer
+    local mine = E.create(G, me, { cat = "dungeon", mode = "plan", title = "Kalendertest", starts = now + 86400, duration = 120,
+        model = "dungeon", slots = { T = 1, H = 1, D = 3 }, ownerRole = "H" }, now)
+    mine.id, mine.kind = E.id(me, mine.token), "event"
+    -- 0.9.77: one row per event with status, cause and repair button (a link that points to nothing is not "synced")
+    do
+        local link = cal.link(G, mine, true)
+        link.state, link.err, link.eventID = "pending", "not-found", 6377003
+        local okRows, errRows = pcall(CU.fillRows, ctx, CU.dialog, cal.summary(G, me, now, ctx))
+        check("calendar: dialog rows render", okRows, errRows)
+        local row for _, r in ipairs(CU.dialog.rows or {}) do if r.model and r.model.ev == mine then row = r end end
+        check("calendar: row shows the event and its status", row ~= nil and row.status:GetText() == addon.L["Linked event not found"], row and row.status:GetText())
+        check("calendar: repair button shown for a not-found link", row ~= nil and row.button:IsShown() == true, true)
+        check("calendar: dialog scrolls (scroll frame + content)", CU.dialog.scroll ~= nil and CU.dialog.rowsContent ~= nil, true)
+        cal.forget(G, mine.id)
+    end
+    -- 0.9.81: an existing, unlinked calendar event is a link candidate (ids are test data only)
+    do
+        local realSupported, realScan, realAdopt, realPump = cal.supported, cal.scan, cal.adopt, cal.pump
+        local candidate = { eventID = 6583003, title = "Kalendertest", day = 9, month = 12, year = 2026, hour = 18, minute = 0,
+            organizer = "Sonarok Nimrison", calendarType = "GUILD_EVENT", modStatus = "CREATOR" }
+        local scanResult = { exact = { candidate }, others = {}, present = {} }
+        cal.supported = function() return true end
+        cal.scan = function() return scanResult end
+        local adopted
+        cal.adopt = function(_, ev, _, cand) adopted = { ev = ev, cand = cand }; return true end
+        cal.pump = function() return true end
+        local linkModel = CU.rowModel(ctx, { ev = mine, mine = true })
+        check("calendar: candidate row says a matching event was found and offers 'Link'", linkModel.key == "candidate" and linkModel.linkMode == true
+            and linkModel.status == addon.L["Matching calendar event found"], linkModel.key)
+        check("calendar: candidate row is not shown as 'to be published'", linkModel.status ~= addon.L["Not published"], true)
+        check("calendar: link dialog opens for one exact candidate", CU.openLink(ctx, mine) == true, true)
+        local d = CU.linkDialog
+        for _, b in ipairs({ d.link, d.other, d.search }) do   -- the mock keeps no enabled flag
+            b.SetEnabled = function(self, v) self.enabledFlag = v and true or false end
+            b.IsEnabled = function(self) return self.enabledFlag end
+        end
+        CU.renderLink()
+        check("calendar: link dialog shows ForeverGuild event and calendar event with organizer", d.fgTitle:GetText() == mine.title
+            and d.calTitle:GetText() == "Kalendertest" and d.calWhen:GetText() == "09.12.2026 18:00"
+            and d.calWho:GetText() == addon.L["Organizer"] .. ": Sonarok Nimrison", d.calWho:GetText())
+        check("calendar: 'link event' is enabled for a unique match, 'another event' is hidden", d.link:IsEnabled() == true and d.other:IsShown() == false, true)
+        d.link._state.scripts.OnClick(d.link)
+        check("calendar: confirming links exactly the shown calendar event", adopted ~= nil and adopted.cand.eventID == 6583003 and adopted.ev == mine, true)
+        check("calendar: dialog closes after linking", d.frame:IsShown() == false, true)
+        -- two matches: nothing can be linked before the player chose
+        local second = { eventID = 6583004, title = "Kalendertest", day = 9, month = 12, year = 2026, hour = 18, minute = 0, organizer = "Sonarok Nimrison" }
+        scanResult = { exact = { candidate, second }, others = {}, present = {} }
+        adopted = nil
+        check("calendar: link dialog opens for several matches", CU.openLink(ctx, mine) == true, true)
+        check("calendar: several matches - link is blocked until the player chose", d.link:IsEnabled() == false and d.other:IsShown() == true, true)
+        d.other._state.scripts.OnClick(d.other)
+        check("calendar: after choosing, the second event is shown and can be linked", d.calHead:GetText() == addon.L["Blizzard calendar event %d of %d"]:format(2, 2)
+            and d.link:IsEnabled() == true, d.calHead:GetText())
+        d.link._state.scripts.OnClick(d.link)
+        check("calendar: the chosen event is linked", adopted ~= nil and adopted.cand.eventID == 6583004, true)
+        -- nothing matches: no dialog (the republish offer comes from the repair flow instead)
+        scanResult = { exact = {}, others = {}, present = {} }
+        check("calendar: no candidate - no link dialog", CU.openLink(ctx, mine) == false, true)
+        cal.supported, cal.scan, cal.adopt, cal.pump = realSupported, realScan, realAdopt, realPump
+    end
+    check("calendar: participant dialog opens", pcall(CU.openParticipants, ctx, mine))
+    local people = CU.people
+    check("calendar: dialog lists guild members but not the organizer", (function()
+        for _, member in ipairs(CU.filterMembers(ctx, mine, people.filters)) do if member.name == me then return false end end
+        return #CU.filterMembers(ctx, mine, people.filters) >= 2
+    end)())
+    check("calendar: online filter", (function()
+        local names = {}
+        for _, member in ipairs(CU.filterMembers(ctx, mine, { text = "", class = "", role = "", online = true })) do names[member.name] = true end
+        return names["Bert-Realm"] == true and names["Cora-Realm"] == nil
+    end)())
+    check("calendar: class filter", #CU.filterMembers(ctx, mine, { text = "", class = "WARRIOR", role = "" }) == 1)
+    check("calendar: role filter", #CU.filterMembers(ctx, mine, { text = "", class = "", role = "T" }) == 1)
+    check("calendar: name search", #CU.filterMembers(ctx, mine, { text = "co", class = "", role = "" }) == 1)
+    check("calendar: level filter", #CU.filterMembers(ctx, mine, { text = "", class = "", role = "", minLevel = 53 }) == 1)
+    sent = {}
+    local added = CU.addPlayers(ctx, mine, { "Bert-Realm", "Cora-Realm" }, "direct")
+    check("calendar: several players entered at once", added == 2)
+    local status = {}
+    for _, entry in ipairs(E.roster(mine).entries) do status[entry.name] = entry.status end
+    check("calendar: direct entry is confirmed", status["Bert-Realm"] == "confirmed" and status["Cora-Realm"] == "confirmed")
+    check("calendar: entries are marked as entered by the organizer (no personal sign-up)",
+        E.roster(mine).entries[1].signup == nil)
+    check("calendar: decisions were sent to the guild", #sent >= 2)
+    check("calendar: already present players are marked, not added twice", (function()
+        for _, member in ipairs(CU.filterMembers(ctx, mine, people.filters)) do
+            if member.name == "Bert-Realm" and member.present ~= "confirmed" then return false end
+        end
+        return true
+    end)())
+    CU.addPlayers(ctx, mine, { "Cora-Realm" }, "tentative")
+    status = {}
+    for _, entry in ipairs(E.roster(mine).entries) do status[entry.name] = entry.status end
+    check("calendar: tentative entry", status["Cora-Realm"] == "tentative")
+    CU.addPlayers(ctx, mine, { "Cora-Realm" }, "bench")
+    status = {}
+    for _, entry in ipairs(E.roster(mine).entries) do status[entry.name] = entry.status end
+    check("calendar: bench entry", status["Cora-Realm"] == "waitlist")
+    -- tooltip for the entered player, menu entries for the organizer
+    local entries = UI.memberEntries(ctx, mine, E.roster(mine).entries[1])
+    local texts = {}
+    for _, entry in ipairs(entries) do texts[#texts + 1] = entry.text or "" end
+    check("calendar: organizer menu offers tentative and co-organizer", table.concat(texts, "|"):find(addon.L["Set tentative"], 1, true) ~= nil
+        and table.concat(texts, "|"):find(addon.L["Appoint as co-organizer"], 1, true) ~= nil)
+    CU.setCoorganizer(ctx, mine, "Bert-Realm", true)
+    check("calendar: co-organizer appointed", E.mayManage(mine, "Bert-Realm"))
+    check("calendar: a plain member is no organizer", not E.mayManage(mine, "Cora-Realm"))
+    CU.setCoorganizer(ctx, mine, "Bert-Realm", false)
+    check("calendar: co-organizer removed", not E.mayManage(mine, "Bert-Realm"))
+    -- participant menu: sections, permissions, bench, receiving side
+    do
+        local function listOf(entries)
+            local out = { headers = {}, texts = {}, destructive = 0, submenu = nil }
+            for _, entry in ipairs(entries) do
+                if entry.header then out.headers[#out.headers + 1] = entry.header end
+                if entry.text then out.texts[#out.texts + 1] = entry.text end
+                if entry.destructive then out.destructive = out.destructive + 1 end
+                if entry.submenu then out.submenu = entry.submenu end
+            end
+            out.joined = table.concat(out.texts, "|")
+            return out
+        end
+        local Lx = addon.L
+        local target
+        for _, entry in ipairs(E.roster(mine).entries) do if entry.name == "Bert-Realm" then target = entry end end
+        local organizer = listOf(UI.memberEntries(ctx, mine, target))
+        check("menu: organizer sees the four sections", #organizer.headers >= 3 and organizer.headers[1] == Lx["Manage participant"]
+            and organizer.headers[#organizer.headers] == Lx["Player"])
+        check("menu: exactly one destructive (red) action", organizer.destructive == 1)
+        check("menu: role change is a submenu", organizer.submenu ~= nil and #organizer.submenu >= 1)
+        check("menu: player interactions present", organizer.joined:find(Lx["Whisper"], 1, true) and organizer.joined:find(Lx["Invite to group"], 1, true)
+            and organizer.joined:find(Lx["View professions"], 1, true))
+        check("menu: confirmed participant is not offered 'confirm' again", not organizer.joined:find(Lx["Confirm participant"], 1, true))
+        local plainCtx = setmetatable({ player = function() return "Cora-Realm" end }, { __index = ctx })
+        local plain = listOf(UI.memberEntries(plainCtx, mine, target))
+        check("menu: a normal participant gets no management actions", plain.destructive == 0 and plain.headers[1] == Lx["Player"]
+            and not plain.joined:find(Lx["Move to waitlist"], 1, true) and not plain.joined:find(Lx["Decline sign-up"], 1, true))
+        check("menu: the organizer row offers no management", (function()
+            local row
+            for _, entry in ipairs(E.roster(mine).entries) do if entry.name == me then row = entry end end
+            return row == nil or listOf(UI.memberEntries(ctx, mine, row)).destructive == 0
+        end)())
+        -- bench is separate and does not count
+        local rosterNow = E.roster(mine)
+        local benched
+        for _, entry in ipairs(rosterNow.entries) do if entry.status == "waitlist" then benched = entry end end
+        check("bench: benched player is listed separately", benched ~= nil)
+        UI.decide(ctx, mine, "Bert-Realm", "W", "D")
+        local after = E.roster(mine)
+        check("bench: bench does not count towards the group", after.counts.total == rosterNow.counts.total - 1 and after.counts.waitlist >= 1)
+        local benchTarget
+        for _, entry in ipairs(after.entries) do if entry.name == "Bert-Realm" then benchTarget = entry end end
+        check("bench: menu offers the core group, not the waitlist again",
+            listOf(UI.memberEntries(ctx, mine, benchTarget)).joined:find(Lx["Move to the core group"], 1, true) ~= nil
+            and not listOf(UI.memberEntries(ctx, mine, benchTarget)).joined:find(Lx["Move to waitlist"], 1, true))
+        UI.decide(ctx, mine, "Bert-Realm", "C", "D")
+        check("bench: back in the core group", (function()
+            for _, entry in ipairs(E.roster(mine).entries) do if entry.name == "Bert-Realm" then return entry.status == "confirmed" end end
+        end)())
+        UI.decide(ctx, mine, "Bert-Realm", "C", "H")
+        check("role: change is applied", (function()
+            for _, entry in ipairs(E.roster(mine).entries) do if entry.name == "Bert-Realm" then return entry.role == "H" end end
+        end)())
+        -- receiving side: only organizers/co-organizers decide
+        local decision = E.decide(mine, "Cora-Realm", "R", "D", now)
+        local packet = E.decisionPacket(mine, "Cora-Realm", decision)
+        mine.decisions["Cora-Realm"] = nil
+        check("receive: decision of a plain member is not applied", (function()
+            local stored = E.all(G)[E.id(me, mine.token)] or mine
+            stored.decisions["Cora-Realm"] = nil
+            E.receive(G, "Cora-Realm", packet, { player = me, now = now, canPost = function() return true end })
+            return stored.decisions["Cora-Realm"] == nil
+        end)())
+    end
+    -- the organizer takes himself out of the list and back in
+    local before = E.roster(mine).counts.total
+    check("calendar: organizer leaves the list", E.setOwnerIn(mine, false) and E.roster(mine).counts.total == before - 1)
+    check("calendar: organizer enters again", E.setOwnerIn(mine, true) and E.roster(mine).counts.total == before)
+    check("calendar: the flag travels in the header", (function()
+        E.setOwnerIn(mine, false)
+        local header = E.packets(mine)[1]
+        E.setOwnerIn(mine, true)
+        return header:find("~[afp]*o[afpc]*~") ~= nil or header:find("o~", 1, true) ~= nil
+    end)())
+    -- card icon and menu
+    local card = UI.card(UIParent, ctx, function() end, function() end)
+    mine.rosterCache = E.roster(mine)
+    mine.stateCache = E.state(mine, now, mine.rosterCache.counts)
+    check("calendar: card status icon fills without the API", pcall(CU.fillCard, card, mine, ctx))
+    check("calendar: event menu without the API", pcall(UI.eventEntries, ctx, mine))
+    -- 0.9.89: participant status, withdrawn sign-ups and the tooltip lines (UI paths, no calendar API needed)
+    do
+        local tipLines = {}
+        local oldTip = _G.GameTooltip
+        _G.GameTooltip = setmetatable({}, { __index = function(_, name)
+            return function(_, a, b)
+                if name == "SetOwner" then return end
+                tipLines[#tipLines + 1] = tostring(a) .. (b ~= nil and (" | " .. tostring(b)) or "")
+            end
+        end })
+        local function tipHas(text) for _, line in ipairs(tipLines) do if line:find(text, 1, true) then return true end end return false end
+        local team = E.create(G, me, { cat = "dungeon", mode = "plan", title = "Planung", starts = now + 86400, duration = 120,
+            model = "open", ownerRole = "H" }, now)
+        team.id, team.kind, team.calPub = E.id(me, team.token), "event", true
+        -- UI.decide marks a decision made by hand and refuses nothing else
+        UI.decide(ctx, team, "Bert-Realm", "C", "D")
+        check("0.9.89: a decision made in the participant menu is marked as planned by hand", team.decisions["Bert-Realm"].manual == true)
+        local wishes = E.manualWishes(team)
+        check("0.9.89: it is offered to the calendar as a wish", #wishes == 1 and wishes[1].key == "Bert-Realm" and wishes[1].code == "C")
+        UI.decide(ctx, team, "Cora-Realm", "T", "D")
+        check("0.9.89: 'tentative' is not passed on to the calendar", #E.manualWishes(team) == 1)
+        -- an answer read from the calendar does not erase the planning, but marks the withdrawal
+        local before = team.decisions["Bert-Realm"]
+        local changed = CU.apply(ctx, team, { guid = "Bert-Realm", name = "Bert" }, "O")
+        check("0.9.89: a withdrawn sign-up does not erase a decision made by hand", changed == false and team.decisions["Bert-Realm"] == before and before.d == "C")
+        check("0.9.89: the withdrawal is marked for the tooltip", before.nativeOut ~= nil)
+        CU.apply(ctx, team, { guid = "Bert-Realm", name = "Bert" }, "C")
+        check("0.9.89: the same answer from the calendar keeps the planning flag", team.decisions["Bert-Realm"].manual == true)
+        CU.apply(ctx, team, { guid = "Cora-Realm", name = "Cora" }, "C")
+        local viaCal = team.decisions["Cora-Realm"]
+        CU.apply(ctx, team, { guid = "Cora-Realm", name = "Cora" }, "O")
+        check("0.9.89: a withdrawal of a sign-up that came from the calendar is applied", team.decisions["Cora-Realm"].d == "O")
+        check("0.9.89: such an answer was never planned by hand", viaCal.manual == nil)
+        -- tooltip: the organizer sees what the calendar knows; nothing is claimed that was not read
+        local link = cal.link(G, team, true)
+        link.state, link.seen = "synced", { ["Bert-Realm"] = 6 }
+        local info = CU.participantStates(ctx, team, link)
+        check("0.9.89: tooltip numbers: one planned, one in the calendar, none transferred", info and info.planned == 1 and info.inCalendar == 1 and info.transferred == 0)
+        link.seen = {}
+        info = CU.participantStates(ctx, team, link)
+        check("0.9.89: a planned player without an invite entry is 'not in the calendar yet'", info.planned - info.inCalendar == 1)
+        link.pushed = { ["Bert-Realm"] = { drev = team.decisions["Bert-Realm"].drev, confirmed = false, why = "not-offered" } }
+        check("0.9.89: a refusal of the calendar is counted", CU.participantStates(ctx, team, link).refused == 1)
+        tipLines = {}
+        check("0.9.89: tooltip of the own event renders", pcall(CU.tooltip, {}, ctx, team))
+        check("0.9.89: tooltip names the planned players and the missing entries", tipHas(addon.L["Planned by hand"]) and tipHas(addon.L["Not in the calendar yet"]))
+        -- imported event: organizer, honest text, no claim that the participant is registered
+        local imp = E.create(G, "Fremd-Realm", { cat = "dungeon", mode = "plan", title = "Importiert", starts = now + 86400, duration = 120,
+            model = "open", ownerRole = "H" }, now)
+        imp.id, imp.kind, imp.native, imp.ownerName = E.id("Fremd-Realm", imp.token), "event", { id = 1 }, "Fremd"
+        cal.link(G, imp, true).state = "synced"
+        tipLines = {}
+        check("0.9.89: tooltip of an imported event renders", pcall(CU.tooltip, {}, ctx, imp))
+        check("0.9.89: imported tooltip: read from the calendar, event not written back", tipHas(addon.L["Sign-ups and changes are read from the calendar. The event itself is never written back to it."]))
+        check("0.9.89: imported tooltip shows the organizer", tipHas("Fremd"))
+        check("0.9.89: another organizer's event shows no participant planning", not tipHas(addon.L["Planned by hand"]))
+        -- capability and result texts
+        local phaseTextB = CU.phaseText()
+        check("0.9.89: phase text names the new locked functions", phaseTextB:find(addon.L["Pass on participant status"], 1, true) ~= nil
+            and phaseTextB:find(addon.L["Withdraw own sign-up"], 1, true) ~= nil)
+        cal.result.phaseLocked.status = 2
+        check("0.9.89: run result names the locked status transfer", CU.resultText(cal.progress()):find(addon.L["Pass on participant status"], 1, true) ~= nil)
+        cal.result.phaseLocked.status = nil
+        check("0.9.89: reason text for 'not offered' says what happened", CU.reasonText("not-offered") ~= nil and CU.reasonText("not-offered") == addon.L["The calendar does not offer this change for this participant (or you may not change the event); nothing was changed."])
+        check("0.9.89: afterDecision without the calendar API does nothing", pcall(CU.afterDecision, ctx, team))
+        _G.GameTooltip = oldTip
+    end
+
+    check("calendar: settings registered", (function()
+        local pages = {}
+        local S = { page = function(id) pages[id] = true end, add = function() end }
+        CU.registerSettings(S, ctx)
+        return pages.calendar == true
+    end)())
+    _G.C_Calendar = oldCalendar
+    check("calendar: event frame registers without the API", pcall(CU.init, ctx))
+    check("calendar: automatic run without links does nothing", cal.auto(G, me, now, ctx) == 0)
+    check("calendar: cancel without a link does nothing", pcall(CU.afterCancel, ctx, mine))
+    check("calendar UI does not write the global StaticPopupDialogs (taint of the Blizzard popups)", rawget(_G, "StaticPopupDialogs") == nil)
+    check("calendar UI has its own confirmation frame instead of StaticPopup_Show", type(CU.confirm) == "function")
+    check("calendar: failing calendar never loses the event", E.all(G)[E.id(me, mine.token)] ~= nil)
+end
 
 flush()
 io.write(failures == 0 and "\nALL TESTS PASSED\n" or ("\n%d FAILURE(S)\n"):format(failures))

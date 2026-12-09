@@ -11,7 +11,7 @@ local de, en = load("deDE"), load("enUS")
 -- Same in both languages on purpose.
 local same = { Dungeon = true, PvP = true, Quest = true, Details = true, Status = true, DETAILS = true, April = true,
     August = true, September = true, November = true, Mo = true, Fr = true, Sa = true, ["Quest #%d"] = true, ["%s"] = true,
-    ["2  Details"] = true, Tank = true, Online = true, Offline = true, Zone = true, ["Coming Soon"] = true, ["COMING SOON"] = true, Name = true, Normal = true, ["Gold: %s · %s"] = true, ["    "] = true, Neutral = true, ["Status: %s"] = true }
+    ["2  Details"] = true, Tank = true, Online = true, Offline = true, Zone = true, ["Coming Soon"] = true, ["COMING SOON"] = true, Name = true, Normal = true, ["Gold: %s · %s"] = true, ["    "] = true, Neutral = true, ["Status: %s"] = true, Twink = true }
 local keys, seen = {}, {}
 for _, file in ipairs({ "ForeverGuild/Events.lua", "ForeverGuild/EventsUI.lua", "ForeverGuild/EventWizard.lua",
     "ForeverGuild/BankData.lua", "ForeverGuild/BankUI.lua" }) do

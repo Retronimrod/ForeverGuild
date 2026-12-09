@@ -76,7 +76,9 @@ for _, goal in ipairs(events.goals) do validGoal[goal] = true end
 for _, rule in ipairs(events.lootRules) do validLoot[rule] = true end
 local validStatus = { open = true, closed = true, started = true, done = true, cancelled = true }
 local validState = { ["in"] = true, tent = true, out = true }
-local validDecision = { C = true, W = true, R = true, A = true, N = true }
+-- C confirmed, W waitlist, R declined by the organizer, A attended, N no-show; T entered tentatively and O declined
+-- by the player (both written by an organizer, e.g. from the Blizzard calendar). Older versions ignore T and O.
+local validDecision = { C = true, W = true, R = true, A = true, N = true, T = true, O = true }
 
 -- Removes characters that would break the packet format or the chat/UI markup.
 function events.clean(value, limit)
@@ -123,6 +125,7 @@ function events.store(guild)
     root.seen = root.seen or {}
     root.series = root.series or {}
     root.read = root.read or {}
+    root.cal = root.cal or { links = {} }
     return root
 end
 
@@ -264,13 +267,73 @@ end
 
 -- Roster: combines member sign-ups and organizer decisions -------------------------------------------
 
-local STATUS_ORDER = { confirmed = 1, tentative = 2, attended = 3, signed = 4, waitlist = 5, noshow = 6, rejected = 7, out = 8 }
+local STATUS_ORDER = { confirmed = 1, tentative = 2, attended = 3, signed = 4, waitlist = 5, noshow = 6, rejected = 7, out = 8, duplicate = 9 }
 events.statusOrder = STATUS_ORDER
 
 local function decisionValid(signup, decision)
     if not decision then return false end
     if not signup then return true end -- added by the organizer (or migrated)
     return (decision.mrev or 0) >= (signup.rev or 0)
+end
+
+-- One player, one place (0.9.94). Sign-ups and decisions are kept per character; what belongs to the same player is
+-- decided by the hook events.sameplayer (Players.lua: own characters, or characters both sides announced). Several
+-- active entries of one player are never deleted: one of them counts (a confirmed or attended one, else the most
+-- recent sign-up) and the others are shown as "duplicate" and take no place, until the player chooses the character.
+-- The organizer's own character takes part by itself (unless ownerOut), so another character of the organizer is a
+-- duplicate as well.
+local ACTIVE_STATUS = { confirmed = 1, attended = 1, tentative = 2, signed = 3, waitlist = 4 }
+function events.markDuplicates(ev, entries)
+    local same = events.sameplayer
+    if not same then return end
+    local groups = {}
+    for _, entry in ipairs(entries) do
+        if ACTIVE_STATUS[entry.status] then
+            local placed = false
+            for _, group in ipairs(groups) do
+                if same(group[1].name, entry.name) then group[#group + 1] = entry; placed = true; break end
+            end
+            if not placed then groups[#groups + 1] = { entry } end
+        end
+    end
+    for _, group in ipairs(groups) do
+        local withOwner = not ev.ownerOut and ev.owner ~= nil and same(group[1].name, ev.owner)
+        if #group > 1 or withOwner then
+            local keep
+            if not withOwner then
+                for _, entry in ipairs(group) do
+                    if not keep then keep = entry else
+                        local a, b = ACTIVE_STATUS[entry.status], ACTIVE_STATUS[keep.status]
+                        if a < b or (a == b and ((entry.at or 0) > (keep.at or 0)
+                            or ((entry.at or 0) == (keep.at or 0) and entry.name < keep.name))) then keep = entry end
+                    end
+                end
+            end
+            for _, entry in ipairs(group) do
+                if entry ~= keep then
+                    entry.duplicate, entry.dupOf, entry.realStatus = true, keep and keep.name or ev.owner, entry.status
+                    entry.status = "duplicate"
+                end
+            end
+            if keep then keep.hasDuplicates = true end
+        end
+    end
+end
+
+-- Active sign-ups of all characters of one player (a character itself first): { { member, signup }, ... }.
+function events.signupsOfPlayer(ev, player)
+    local list = {}
+    for member, signup in pairs(ev.signups or {}) do
+        if signup.state ~= "out" and (events.same(member, player) or (events.sameplayer and events.sameplayer(member, player))) then
+            list[#list + 1] = { member = member, signup = signup }
+        end
+    end
+    table.sort(list, function(a, b)
+        local x, y = events.same(a.member, player), events.same(b.member, player)
+        if x ~= y then return x end
+        return tostring(a.member) < tostring(b.member)
+    end)
+    return list
 end
 
 -- Returns { entries, counts } where counts[T/H/D] are occupied role slots, counts.total the
@@ -291,25 +354,34 @@ function events.roster(ev, eligible)
                 local code = decision.d
                 status = (code == "C" and (signup and signup.state == "tent" and "tentative" or "confirmed"))
                     or (code == "W" and "waitlist") or (code == "R" and "rejected")
-                    or (code == "A" and "attended") or (code == "N" and "noshow") or "signed"
+                    or (code == "A" and "attended") or (code == "N" and "noshow") or (code == "T" and "tentative")
+                    or (code == "O" and "out") or "signed"
                 role = decision.role or role
             end
             entries[#entries + 1] = { name = name, status = status, role = role, signup = signup, decision = decision,
                 alt = signup and signup.alt or "", note = signup and signup.note or "", at = signup and signup.at or 0,
                 synced = valid }
-            if status == "confirmed" or status == "tentative" or status == "attended" then
-                counts.total = counts.total + 1
-                if role and counts[role] then counts[role] = counts[role] + 1 end
-            elseif status == "waitlist" then
-                counts.waitlist = counts.waitlist + 1
-            elseif status == "signed" then
-                counts.pending = counts.pending + 1
-            end
         end
     end
-    -- The organizer always takes part, with their own role.
-    counts.total = counts.total + 1
-    if ev.ownerRole and counts[ev.ownerRole] then counts[ev.ownerRole] = counts[ev.ownerRole] + 1 end
+    events.markDuplicates(ev, entries)
+    for _, entry in ipairs(entries) do
+        local status, role = entry.status, entry.role
+        if status == "confirmed" or status == "tentative" or status == "attended" then
+            counts.total = counts.total + 1
+            if role and counts[role] then counts[role] = counts[role] + 1 end
+        elseif status == "waitlist" then
+            counts.waitlist = counts.waitlist + 1
+        elseif status == "signed" then
+            counts.pending = counts.pending + 1
+        elseif status == "duplicate" then
+            counts.duplicates = (counts.duplicates or 0) + 1
+        end
+    end
+    -- The organizer takes part with their own role, unless they have taken themselves out of the list (ownerOut).
+    if not ev.ownerOut then
+        counts.total = counts.total + 1
+        if ev.ownerRole and counts[ev.ownerRole] then counts[ev.ownerRole] = counts[ev.ownerRole] + 1 end
+    end
     table.sort(entries, function(a, b)
         local first, second = STATUS_ORDER[a.status] or 9, STATUS_ORDER[b.status] or 9
         if first ~= second then return first < second end
@@ -326,6 +398,19 @@ function events.roster(ev, eligible)
     end
     if counts.capacity and not ev.slots then counts.full = counts.total >= counts.capacity end
     return { entries = entries, counts = counts }
+end
+
+-- Organizer decisions made by hand (decision.manual) that may be passed on to the native invite entry of the player (0.9.89):
+-- { key = member, code = "C" | "W", drev }. Players that answered "out" themselves, and the organizer, are not listed.
+function events.manualWishes(ev)
+    local list = {}
+    for _, entry in ipairs(events.roster(ev).entries) do
+        local decision = entry.decision
+        if decision and decision.manual and (decision.d == "C" or decision.d == "W") and entry.status ~= "out" and not events.same(entry.name, ev.owner) then
+            list[#list + 1] = { key = entry.name, code = decision.d, drev = decision.drev or 0 }
+        end
+    end
+    return list
 end
 
 -- Free places for a role (nil role = any). Returns a number (math.huge when unlimited).
@@ -416,7 +501,7 @@ function events.validate(ev, now)
 end
 
 local COPY = { "cat", "mode", "title", "desc", "req", "place", "starts", "duration", "deadline", "expires", "minLevel",
-    "maxLevel", "model", "size", "ownerRole", "approve", "autofill", "partners", "dungeon", "goal", "runs" }
+    "maxLevel", "model", "size", "ownerRole", "approve", "autofill", "partners", "dungeon", "goal", "runs", "ownerOut" }
 
 local function copyTargets(targets)
     if not targets then return nil end
@@ -491,6 +576,62 @@ function events.create(guild, owner, fields, now, repeatEvery, repeatCount)
     return ev
 end
 
+-- Native calendar events (0.9.88) ------------------------------------------------------------------------------------
+-- A guild event that was created in the Blizzard calendar (and not by ForeverGuild) becomes a LOCAL copy here. The native
+-- calendar is the shared medium: every client with the event in its calendar builds the same event, so nothing is sent for it.
+-- The identity is deterministic: owner = the creator's GUID (read from the native invite list), token = "0-<native event ID>"
+-- (the guild is the store key). "0-" keeps the token valid for the packet format (a creation time of 0 is never "in the
+-- future"). When the creator runs ForeverGuild as well, the header of their own event carries the same ID and merges.
+function events.nativeToken(nativeID)
+    local text = type(nativeID) == "number" and ("%.0f"):format(nativeID) or tostring(nativeID or "")
+    if not text:match("^%d+$") or #text > 22 then return nil end
+    return "0-" .. text
+end
+
+local NATIVE_CATEGORY = { [0] = "raid", [1] = "dungeon", [2] = "pvp" }       -- Enum.CalendarEventType; Meeting/Other -> "guild"
+
+-- spec: owner (GUID of the creator), ownerName, nativeID, clubID, title, desc, starts (server time), nativeType (CalendarEventType).
+-- Returns ev, true (created) | ev, false (already known) | nil, reason.
+function events.importNative(guild, spec, now)
+    if type(spec) ~= "table" or not spec.owner or spec.owner == "" or #spec.owner > 60 then return nil, "owner" end
+    local token = events.nativeToken(spec.nativeID)
+    if not token then return nil, "id" end
+    local store = events.store(guild)
+    local id = events.id(spec.owner, token)
+    if store.tombs[id] then return nil, "deleted" end
+    local known = store.events[id]
+    if known and not known.stub then return known, false end
+    local fields = { cat = NATIVE_CATEGORY[tonumber(spec.nativeType) or -1] or "guild", mode = "plan", model = "open",
+        title = events.clean(spec.title or "", 52), desc = events.clean(spec.desc or "", 150), starts = spec.starts }
+    local ok, reason = events.validate(fields, now)
+    if not ok then return nil, reason end
+    local ev = known or { owner = spec.owner, token = token, signups = {}, decisions = {} }
+    ev.stub, ev.rev, ev.lootRev, ev.status, ev.created = nil, 1, 0, "open", now
+    ev.ownerName = events.clean(spec.ownerName or "", 48)
+    if ev.ownerName == "" then ev.ownerName = nil end
+    for key, value in pairs(fields) do ev[key] = value end
+    ev.calPub = true                       -- it has a native calendar entry: personal answers can be passed on
+    ev.native = { id = spec.nativeID, club = spec.clubID, at = now }
+    ev.rightsOk = true                     -- the calendar server already checked who may create guild events
+    store.events[id] = ev
+    return ev, true
+end
+
+-- A change made in the native calendar (title, description, start) is taken over by a native event. Returns true when
+-- something changed. Nothing else of the event (roles, participants, status) is touched.
+function events.refreshNative(ev, spec, now)
+    if not ev or not ev.native or ev.status == "cancelled" or ev.status == "done" or type(spec) ~= "table" then return false end
+    local fields = { cat = ev.cat, mode = ev.mode, model = ev.model, title = events.clean(spec.title or ev.title, 52),
+        desc = spec.desc ~= nil and events.clean(spec.desc, 150) or ev.desc, starts = spec.starts or ev.starts }
+    if fields.title == "" then fields.title = ev.title end
+    if fields.title == ev.title and fields.desc == ev.desc and fields.starts == ev.starts then return false end
+    if not events.validate(fields, now) then return false end
+    ev.title, ev.desc, ev.starts = fields.title, fields.desc, fields.starts
+    ev.rev = ev.rev + 1
+    ev.native.at = now
+    return true
+end
+
 -- Organizer side: keeps up to SERIES_AHEAD future occurrences per series.
 function events.extendSeries(guild, owner, now)
     local store = events.store(guild)
@@ -550,6 +691,17 @@ function events.edit(ev, fields, now)
     return changes
 end
 
+-- The organizer enters themselves into the participant list or leaves it (still the organizer).
+function events.setOwnerIn(ev, enter)
+    if ev.status == "cancelled" or ev.status == "done" then return false end
+    local out = (not enter) or nil
+    if (ev.ownerOut or nil) == out then return false end
+    ev.ownerOut = out
+    ev.rev = ev.rev + 1
+    ev.dirty, ev.nextShare = true, 0
+    return true
+end
+
 -- Organizer status change with the allowed transitions only.
 local TRANSITIONS = {
     open = { closed = true, started = true, cancelled = true },
@@ -599,7 +751,14 @@ end
 -- Member sign-up ---------------------------------------------------------------------------------
 
 -- fields: state ("in"/"tent"/"out"), role, alt (string of role letters), note, lootAck.
+-- fields.member: the character that takes part (default: the logged in one). It has to belong to the same player.
+-- Signing up with one character takes the sign-ups of the player's other characters out ("out", never deleted); they
+-- are returned as a second value (list of member keys) so the caller can announce them.
 function events.signUp(ev, player, fields, now)
+    local member = fields.member or player
+    if member ~= player and not (events.sameplayer and events.sameplayer(player, member)) then return nil end
+    local actor = player
+    player = member
     if events.same(ev.owner, player) or ev.status == "cancelled" or ev.status == "done" then return nil end
     local state = fields.state
     if not validState[state] then return nil end
@@ -619,10 +778,28 @@ function events.signUp(ev, player, fields, now)
     local signup = { state = state, role = ev.slots and fields.role or nil, alt = alt, note = events.clean(fields.note, 60),
         rev = (old and old.rev or 0) + 1,
         at = (old and old.state ~= "out" and old.at) or now,
-        lootAck = fields.lootAck or (old and old.lootAck) or ev.lootRev or 0, mine = true, nextShare = 0 }
+        lootAck = fields.lootAck or (old and old.lootAck) or ev.lootRev or 0, mine = true, nextShare = 0,
+        byOther = actor ~= player and actor or nil }
     if state == "out" then signup.role, signup.alt = old.role, old.alt end
     ev.signups[player] = signup
-    return signup
+    local released = {}
+    if state ~= "out" and events.sameplayer then
+        local others = {}
+        for key, other in pairs(ev.signups) do
+            if key ~= player and other.state ~= "out" and not events.same(key, player) and events.sameplayer(key, player) then
+                others[#others + 1] = key
+            end
+        end
+        table.sort(others, function(a, b) return tostring(a) < tostring(b) end)
+        for _, key in ipairs(others) do
+            local other = ev.signups[key]
+            ev.signups[key] = { state = "out", role = other.role, alt = other.alt, note = other.note, rev = (other.rev or 0) + 1,
+                at = other.at, lootAck = other.lootAck, mine = true, nextShare = 0, switchedTo = player,
+                byOther = actor ~= key and actor or nil }
+            released[#released + 1] = key
+        end
+    end
+    return signup, released
 end
 
 -- Organizer decision about a member. code: C, W, R, A, N or nil (remove the decision).
@@ -654,6 +831,7 @@ function events.reconcile(ev, now)
                 and not (decision.d == "W" and not ev.approve)
             if keep then
                 local again = events.decide(ev, entry.name, decision.d, decision.role, now)
+                if again and decision.manual then again.manual = true end
                 changed[#changed + 1] = { name = entry.name, decision = again }
             end
         end
@@ -716,7 +894,7 @@ local PART_KINDS = { "ET", "ED", "ER", "EG", "EL", "EO" }
 local PART_BIT = { ED = 1, EG = 2, EL = 4, EO = 8, ER = 16 }
 
 local function flagString(ev)
-    return (ev.approve and "a" or "") .. (ev.autofill and "f" or "") .. (ev.partners and "p" or "")
+    return (ev.approve and "a" or "") .. (ev.autofill and "f" or "") .. (ev.partners and "p" or "") .. (ev.calPub and "c" or "") .. (ev.ownerOut and "o" or "")
 end
 
 local function hasBit(mask, bit) return mask and math.floor(mask / bit) % 2 == 1 end
@@ -961,6 +1139,10 @@ function receivePacket(guild, sender, packet, ctx)
             local base = relayed and 4 or 3
             local member = relayed and canon(f[4] or "") or sender
             if relayed and (member == "" or #member > 60 or member:find("[~;|%c]")) then return reject("member name") end
+            -- A character of the same player (announced by both sides, Players.lua) speaks for the member itself: that is
+            -- not a forwarded copy but the member's own sign-up, entered with another of their characters.
+            local delegated = relayed and member ~= sender and events.sameplayer ~= nil and events.sameplayer(sender, member)
+            if delegated then relayed = false end
             if relayed and ctx.isMember and not ctx.isMember(member) then return reject("member not in guild") end
             -- An online member shares the own sign-up; forwarding is only for offline members.
             if relayed and ctx.isOnline and ctx.isOnline(member) then return reject("forwarding refused: member is online") end
@@ -974,7 +1156,7 @@ function receivePacket(guild, sender, packet, ctx)
             if relayed then
                 if old and old.mine then return reject("own sign-up is kept") end
                 if old and (not old.via or old.rev >= rev) then return duplicate() end
-            elseif old and old.rev >= rev and not old.via then
+            elseif old and old.rev >= rev and (not old.via or delegated) then
                 return duplicate()
             end
             ev.signups[member] = { state = state, role = role, alt = alt, note = note, rev = rev, at = at, lootAck = lootAck or 0,
@@ -1052,6 +1234,8 @@ function receivePacket(guild, sender, packet, ctx)
         local flags = f[20] or ""
         fields.approve, fields.autofill, fields.partners = flags:find("a", 1, true) ~= nil, flags:find("f", 1, true) ~= nil,
             flags:find("p", 1, true) ~= nil
+        fields.calPub = flags:find("c", 1, true) ~= nil or nil
+        fields.ownerOut = flags:find("o", 1, true) ~= nil or nil
         if fields.model == "dungeon" or fields.model == "raid" or fields.model == "custom" then
             fields.slots = { T = num(f[15]), H = num(f[16]), D = num(f[17]) }
         end
@@ -1566,6 +1750,18 @@ function events.tick(guild, player, now, send, keepDays)
             if mine and mine.mine and shareable and (mine.nextShare or 0) <= now then
                 events.enqueue(events.signupPacket(ev, mine), { key = "ES:" .. id, prio = 2 }, now)
                 mine.nextShare = now + events.SIGNUP_SHARE_EVERY + math.random(0, 60)
+                mine.byOther = nil
+            end
+            -- Sign-ups of the player's other characters that were entered with this character are announced with the
+            -- member named (the character itself sends its own again after its next login).
+            if not ev.stub and shareable and events.sameplayer then
+                for member, signup in pairs(ev.signups) do
+                    if signup.mine and signup.byOther and member ~= player and not events.same(member, player)
+                        and (signup.nextShare or 0) <= now and events.sameplayer(member, player) then
+                        events.enqueue(events.relaySignupPacket(ev, member, signup), { key = "EU:" .. id .. ":" .. tostring(member), prio = 2 }, now)
+                        signup.nextShare = now + events.SIGNUP_SHARE_EVERY + math.random(0, 60)
+                    end
+                end
             end
             -- Decisions of co-organizers are shared by their own client.
             if not ev.stub and not own and events.mayManage(ev, player) and shareable then

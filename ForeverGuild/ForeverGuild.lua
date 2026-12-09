@@ -5,7 +5,7 @@ local bankScan, startBankScan, scanVisibleBank, requestBankSnapshot
 local lastBankRequest, lastBankReply = -60, -60
 local showOrderMenu, showOrderDialog, orderMenu, orderDialog, orderChannel
 local orderNotice, updateOrderNotice
-local addonVersion = "0.9.71"
+local addonVersion = "0.9.94"
 local settingsWindow, minimapIcon, guildShortcut
 local updateGuildShortcut
 local prefix, rolePrefix = "ForeverGuild1", "ForeverGuildRole"
@@ -171,7 +171,7 @@ local function sendNext()
             after(0, sendNext)
             return
         end
-        local channelPrefix = message:match("^[RAS]:") and rolePrefix or prefix
+        local channelPrefix = message:match("^[RASMF]:") and rolePrefix or prefix
         local ok, status = pcall(chat.SendAddonMessage, channelPrefix, message, "GUILD")
         local success = Enum and Enum.SendAddonMessageResult and Enum.SendAddonMessageResult.Success or 0
         if not ok or (status ~= nil and status ~= success and status ~= true) then
@@ -237,8 +237,19 @@ local function selfRoleMessage(record)
     return ("S:%.0f:%d:%d"):format(record.revision, record.mask, record.spec)
 end
 
+-- The own main/twink assignment, only while sharing is on (or once to withdraw it): Twinks.lua decides.
+local function publishLink(force)
+    if not database or not roleChannel then return end
+    local message, commit, differs = addon.twinks.outgoing()
+    if message and (force or differs) and enqueue({ message }) then commit() end
+    -- The player identity announcement (Players.lua): only while sharing is on, withdrawn once when it is switched off.
+    local announcement, done, changed = addon.players.outgoing()
+    if announcement and (force or changed) and enqueue({ announcement }) then done() end
+end
+
 local function publishRoles()
     if not database or not roleChannel then return end
+    publishLink(true)
     local own = roleRecords[player]
     if own and own.author == player then enqueue({ selfRoleMessage(own) }) end
     enqueue({ "R:" .. (own and own.mask or ForeverGuildOwnRoles or 0) })
@@ -621,6 +632,11 @@ function addon.refreshIdentity(rows, force)
     addon.identityRefreshedAt = GetTime()
     local ok, err = pcall(ident.refresh, rows, fullName)
     if not ok then diagnose("ERROR", "identity", err); return end
+    if addon.twinks then
+        addon.twinks.register(player and player:match("^[^-]+"))
+        addon.twinks.prune()
+        addon.players.prune()
+    end
     if guildKey and ident.ready() and ident.migrationDue(guildKey) and ForeverGuildEvents and ForeverGuildEvents[guildKey]
         and GetTime() - (addon.identityMigratedAt or -120) >= 60 then
         addon.identityMigratedAt = GetTime()
@@ -1394,12 +1410,19 @@ local function refreshRosterView()
         local zone = online and ((data and data.zone) or member.zone) or nil
         return note, (zone ~= "" and zone or nil), online
     end
+    -- Main / twink filter: by the assignments the player made or members chose to share (Twinks.lua).
+    local kindFilter = window.rosterKind or "all"
+    local function twinkRole(name)
+        local guid = addon.identity.guidOfRosterKey(name) or (name == player and addon.identity.selfGUID) or nil
+        return addon.twinks.roleOf(guid or name), guid
+    end
     for name, member in pairs(roster) do
         local mask = memberMask(name)
         local note, zone = extra(name, member)
         local searchable = table.concat({member.displayName, member.rank or "", member.className or "", roleText(mask),
             specName(member.class, ownSpec(name)) or "", note, zone or ""}, " ")
-        if name == player or ((not onlineOnly or member.online) and utf8Lower(searchable):find(query, 1, true)) then
+        local kindOk = kindFilter == "all" or twinkRole(name) == kindFilter
+        if name == player or (kindOk and (not onlineOnly or member.online) and utf8Lower(searchable):find(query, 1, true)) then
             members[#members + 1] = { name = name, member = member, roles = mask, note = note, zone = zone }
         end
     end
@@ -1451,7 +1474,8 @@ local function refreshRosterView()
         local classColor = RAID_CLASS_COLORS and RAID_CLASS_COLORS[member.class]
         local synced = database and database[name] ~= nil
         destination[#destination + 1] = {
-            text = member.displayName, selected = name == rosterSelected,
+            text = member.displayName .. addon.twinks.marker(addon.identity.guidOfRosterKey(name)
+                or (name == player and addon.identity.selfGUID) or name), selected = name == rosterSelected,
             color = online and (classColor or gold) or muted,
             synced = synced,
             labelOffset = window.rosterColumns[2].x,
@@ -1470,6 +1494,8 @@ local function refreshRosterView()
                 GameTooltip:SetText(member.displayName, classColor and classColor.r or 1, classColor and classColor.g or .82,
                     classColor and classColor.b or .24)
                 GameTooltip:AddLine(("%s %s · %s"):format(L["Level"], tostring(member.level or "–"), member.className or "–"), 1, 1, 1)
+                addon.twinks.tooltipLines(GameTooltip, addon.identity.guidOfRosterKey(name)
+                    or (name == player and addon.identity.selfGUID) or name, L)
                 GameTooltip:AddDoubleLine(L["Guild rank"], member.rank or "–", 1, .82, .24, 1, 1, 1)
                 GameTooltip:AddDoubleLine(L["Roles"], roleText(entry.roles), 1, .82, .24, 1, 1, 1)
                 GameTooltip:AddDoubleLine(L["Specialization"], specName(member.class, ownSpec(name)) or "–", 1, .82, .24, 1, 1, 1)
@@ -1507,6 +1533,8 @@ local function refreshRosterView()
             skill = data.skill, maximum = data.maximum }
     end
     table.sort(professions, function(a, b) return a.name < b.name end)
+    window.renderCharacterSection(own, own and addon.identity.selfGUID
+        or (rosterSelected and (addon.identity.guidOfRosterKey(rosterSelected) or rosterSelected)))
     window.renderProfileProfessions(professions)
     window.rosterRecipes:SetEnabled(profile ~= nil and #professions > 0)
     window.rosterWhisper:SetEnabled(member ~= nil and not own and member.online == true and ChatFrame_SendTell ~= nil)
@@ -2094,6 +2122,20 @@ local function buildRosterView()
     online:SetScript("OnClick", refresh)
     heading(members, L["Online only"], 412, -80)
     window.onlineOnly = online
+    -- All characters / main characters / twinks (session filter, nothing is saved).
+    window.rosterKind = "all"
+    local kindFilter = addon.recipeFinder.widgets.dropdown(members, 150, function()
+        return { { "all", L["All characters"] }, { "main", L["Main characters"] }, { "twink", L["Twinks"] } }
+    end, function() return window.rosterKind end, function(value) window.rosterKind = value; refresh() end)
+    kindFilter:SetPoint("TOPLEFT", 500, -72)
+    kindFilter:HookScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+        GameTooltip:SetText(L["Main and twink filter"])
+        GameTooltip:AddLine(L["Based on assignments that members chose to share (and your own)."], 1, 1, 1, true)
+        GameTooltip:Show()
+    end)
+    kindFilter:HookScript("OnLeave", function() GameTooltip:Hide() end)
+    window.rosterKindFilter = kindFilter
     -- { caption, base width, sort key, share of extra room, minimum width }
     local headers = {
         { L["Level"], 37, "level", 0, 30 }, { "Name", 99, "displayName", .22, 70 },
@@ -2240,7 +2282,7 @@ local function buildRosterView()
         for i = #rows + 1, #careerRows do careerRows[i]:Hide() end
         local height = 34 + #rows * 24
         careers:SetHeight(height)
-        details:SetHeight(126 + 8 + height + 8 + 296)
+        details:SetHeight(126 + 8 + height + 8 + controls:GetHeight())
         detailScroll:SetVerticalScroll(math.min(detailScroll:GetVerticalScroll(),
             math.max(0, details:GetHeight() - detailScroll:GetHeight())))
     end
@@ -2285,6 +2327,160 @@ local function buildRosterView()
             refresh()
         end, true)
         window.specButtons[index] = control
+    end
+
+    -- Character assignment (main / twink) below the roles. Own character: editable, with the data of the settings page
+    -- (addon.twinks); every other member: the shared assignment, read only.
+    local tw = addon.twinks
+    local top = 296
+    window.assignHeading = heading(controls, L["Character assignment"], 1, -top)
+    -- Compact choice button: icon left of the caption, bronze frame, gold frame + green check when active.
+    local function chooseCard(x, title, icon, tip, action)
+        local card = CreateFrame("Button", nil, controls, "BackdropTemplate")
+        card:SetSize(145, 38)
+        card:SetPoint("TOPLEFT", x, -(top + 22))
+        card:SetBackdrop({ bgFile = "Interface\\Buttons\\WHITE8X8", edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+            edgeSize = 12, insets = { left = 2, right = 2, top = 2, bottom = 2 } })
+        local glow = card:CreateTexture(nil, "BACKGROUND", nil, 1)
+        glow:SetPoint("TOPLEFT", 3, -3)
+        glow:SetPoint("BOTTOMRIGHT", -3, 3)
+        glow:SetColorTexture(1, .82, .38, 1)
+        local art = card:CreateTexture(nil, "ARTWORK")
+        art:SetSize(23, 23)
+        art:SetPoint("LEFT", 9, 0)
+        art:SetTexture(icon)
+        local label = card:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        label:SetPoint("LEFT", art, "RIGHT", 6, 0)
+        label:SetPoint("RIGHT", -26, 0)
+        label:SetJustifyH("LEFT")
+        label:SetWordWrap(false)
+        label:SetText(title)
+        local check = card:CreateTexture(nil, "OVERLAY")
+        check:SetSize(16, 16)
+        check:SetPoint("RIGHT", -8, 0)
+        check:SetTexture("Interface\\Buttons\\UI-CheckBox-Check")
+        local function paint(hover)
+            local active = card.selected
+            if active then card:SetBackdropColor(.17, .115, .05, 1) else card:SetBackdropColor(.05, .032, .022, 1) end
+            card:SetBackdropBorderColor(active and .95 or .44, active and .68 or .28, active and .28 or .14)
+            glow:SetAlpha(hover and .16 or (active and .08 or 0))
+            label:SetTextColor(1, active and .83 or .86, active and .38 or .74)
+            art:SetAlpha(active and 1 or (hover and .95 or .72))
+            art:SetDesaturated(not active and not hover)
+            check:SetShown(active and true or false)
+        end
+        function card:Select(selected) self.selected = selected; paint(self:IsMouseOver()) end
+        card:HookScript("OnEnable", function() paint(false) end)
+        card:HookScript("OnDisable", function() art:SetAlpha(.4); label:SetTextColor(.5, .5, .5) end)
+        card:SetScript("OnClick", action)
+        card:SetScript("OnEnter", function(self)
+            if self:IsEnabled() then paint(true) end
+            GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+            GameTooltip:SetText(title)
+            GameTooltip:AddLine(tip, 1, 1, 1, true)
+            if self.hint then GameTooltip:AddLine(self.hint, 1, .82, .24, true) end
+            GameTooltip:Show()
+        end)
+        card:SetScript("OnLeave", function(self)
+            if self:IsEnabled() then paint(false) end
+            GameTooltip:Hide()
+        end)
+        card:Select(false)
+        return card
+    end
+    local function assign(role, mainGUID)
+        local oldMain = tw.changesMain(role, mainGUID)
+        local function run()
+            window.assignPending = false
+            tw.assignCurrent(role, mainGUID) -- listeners: chat tag, shared link, settings page, this view
+            refresh()
+        end
+        local calendar = addon.eventsUI and addon.eventsUI.calendar
+        if oldMain and calendar and calendar.confirm then
+            local newMain = role == "main" and tw.api.guid() or mainGUID
+            calendar.confirm(addon.eventContext(), L["%s becomes your main character. The previous main character %s becomes a twink. Continue?"]
+                :format(tw.nameOf(newMain) or "?", tw.nameOf(oldMain) or "?"), run)
+            return
+        end
+        run()
+    end
+    window.assignMain = chooseCard(2, L["Main character"], "Interface\\GroupFrame\\UI-Group-LeaderIcon",
+        L["Marks this character as your main character. Your other characters become its twinks. The chat tag follows your settings at once."],
+        function()
+            if tw.currentAssignment().role ~= "main" then assign("main") end
+        end)
+    window.assignTwink = chooseCard(152, L["Twink"], addon.moduleIcons.roster,
+        L["Marks this character as a twink of your main character. Choose the main character below."],
+        function()
+            local state = tw.currentAssignment()
+            if state.role == "twink" or #state.candidates == 0 then return end
+            local main = tw.mainGUID()
+            if main and main ~= state.guid then assign("twink", main) -- the existing main assignment is used
+            else window.assignPending = true; refresh() end
+        end)
+    window.assignCaption = controls:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    window.assignCaption:SetPoint("TOPLEFT", 4, -(top + 68))
+    window.assignCaption:SetText(L["Main character"])
+    local dropdown = CreateFrame("DropdownButton", nil, controls, "WowStyle1DropdownTemplate")
+    dropdown:SetPoint("TOPLEFT", 2, -(top + 82))
+    dropdown:SetWidth(295)
+    dropdown:SetupMenu(function(_, root)
+        for _, item in ipairs(tw.currentAssignment().candidates) do
+            root:CreateRadio(item.name, function() return tw.currentAssignment().main == item.guid end,
+                function() assign("twink", item.guid) end, item.guid)
+        end
+    end)
+    if dropdown.SetDefaultText then dropdown:SetDefaultText(L["Choose main character"]) end
+    window.assignDropdown = dropdown
+    window.assignNote = controls:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    window.assignNote:SetWidth(295)
+    window.assignNote:SetJustifyH("LEFT")
+    window.assignNote:SetWordWrap(true)
+
+    window.renderCharacterSection = function(isOwn, guid)
+        local lines = (not isOwn and guid) and tw.readOnlyLines(guid, L) or {}
+        local show = isOwn or #lines > 0
+        for _, part in ipairs({ window.assignHeading, window.assignMain, window.assignTwink, window.assignCaption,
+            dropdown, window.assignNote }) do part:SetShown(false) end
+        if not show then
+            window.assignPending = false
+            controls:SetHeight(top)
+            return
+        end
+        window.assignHeading:Show()
+        window.assignNote:ClearAllPoints()
+        window.assignNote:Show()
+        if not isOwn then
+            window.assignPending = false
+            window.assignNote:SetPoint("TOPLEFT", 4, -(top + 22))
+            window.assignNote:SetText(table.concat(lines, "\n") .. "\n|cff9a9a9a" .. L["Shared assignment of this player (read only)"] .. "|r")
+            controls:SetHeight(top + 30 + math.max(36, window.assignNote:GetStringHeight()))
+            return
+        end
+        local state = tw.currentAssignment()
+        window.assignMain:Show()
+        window.assignTwink:Show()
+        window.assignMain:Select(state.role == "main")
+        window.assignTwink:Select(state.role == "twink")
+        window.assignMain:SetEnabled(true)
+        window.assignTwink:SetEnabled(#state.candidates > 0 or state.role == "twink")
+        window.assignTwink.hint = #state.candidates == 0 and state.role ~= "twink"
+            and L["No other character of your account is known yet. Log in with it once."] or nil
+        local showDropdown = #state.candidates > 0 and (state.role == "twink" or window.assignPending)
+        if state.role == "twink" then window.assignPending = false end
+        if showDropdown then
+            window.assignCaption:Show()
+            dropdown:Show()
+            if dropdown.GenerateMenu then dropdown:GenerateMenu() end
+            window.assignNote:SetPoint("TOPLEFT", 4, -(top + 114))
+            window.assignNote:SetText(window.assignPending and L["Choose the main character to make this character a twink."] or "")
+            controls:SetHeight(top + 146)
+        else
+            window.assignNote:SetPoint("TOPLEFT", 4, -(top + 68))
+            window.assignNote:SetText(#state.candidates == 0
+                and L["No other character of your account is known yet. Log in with it once."] or "")
+            controls:SetHeight(top + 106)
+        end
     end
 end
 
@@ -2498,6 +2694,8 @@ local function showSettings(pageId)
             L["Opens ForeverGuild from the guild icon on the WoW menu bar."], "account", {
                 get = function() return ForeverGuildSettings and ForeverGuildSettings.guildShortcut == true end,
                 set = function(value) setPreference("guildShortcut", value); updateGuildShortcut() end, default = false })
+
+        addon.twinks.registerSettings(S, L)
 
         S.page("professions", "guild", "Guild professions")
         S.add({ page = "professions", kind = "check", label = L["Open professions automatically"], scope = "character",
@@ -3711,6 +3909,16 @@ function addon.finderContext(picker)
             return name == player or (roster[name] ~= nil and roster[name].online == true)
         end,
         member = function(name) return roster[name] end,
+        -- Other characters of the same player (main and twinks) with their online state.
+        linked = function(name)
+            local list = {}
+            for _, other in ipairs(addon.twinks.linked(name)) do
+                local entry = addon.identity.members[other.guid]
+                list[#list + 1] = { name = other.name, role = other.role,
+                    online = other.guid == addon.identity.selfGUID or (entry ~= nil and entry.online == true) }
+            end
+            return list
+        end,
         displayName = function(name)
             local member = roster[name]
             return member and member.displayName or name:match("^[^-]+") or name
@@ -4814,6 +5022,10 @@ function addon.eventContext()
             if ok and type(name) == "string" and name ~= "" then return name end
         end
     end
+    -- Tooltip line "Main: X" for a sign-up of a twink (setting; nothing about the sign-up changes).
+    ctx.mainLine = function(tooltip, name)
+        if addon.twinks.get("eventTooltip") then addon.twinks.tooltipLines(tooltip, name, L, true) end
+    end
     ctx.displayName = function(name)
         local entry = member(name)
         if entry and entry.displayName then return entry.displayName end
@@ -4916,10 +5128,25 @@ function addon.eventContext()
     ctx.members = function()
         local result = {}
         for key, entry in pairs(roster) do
+            local mask, letters = memberMask(key), ""
+            for index, role in ipairs({ "T", "H", "D" }) do
+                if hasRole(mask, roles[index].bit) then letters = letters .. role end
+            end
+            local okSpec, spec = pcall(function() return specName(entry.class, ownSpec(key)) end)
             result[#result + 1] = { name = addon.identity.guidOfRosterKey(key) or key, displayName = entry.displayName or key,
-                class = entry.class, level = entry.level, online = entry.online == true }
+                class = entry.class, level = entry.level, online = entry.online == true, roles = letters,
+                spec = okSpec and spec or nil, target = entry.target }
         end
         return result
+    end
+    -- Known roles (letters) of a member, for the automatic role of a manual entry.
+    ctx.memberRoles = function(name)
+        local key = addon.memberRosterKey(name) or name
+        local mask, letters = memberMask(key), ""
+        for index, role in ipairs({ "T", "H", "D" }) do
+            if hasRole(mask, roles[index].bit) then letters = letters .. role end
+        end
+        return letters
     end
     -- Opens the member in the guild overview (profile with professions and roles).
     ctx.showMember = function(name)
@@ -4930,6 +5157,38 @@ function addon.eventContext()
         if window.rosterSearch and window.rosterSearch.SetText then window.rosterSearch:SetText("") end
         rosterSelected = name
         activeTab = "roster"
+        refresh()
+    end
+    -- Player interactions for the participant menu (same data and rules as the roster menu).
+    local function targetOf(name)
+        local entry = member(name)
+        return entry and (entry.target or entry.displayName) or nil
+    end
+    ctx.canAddFriend = function() return C_FriendList ~= nil and C_FriendList.AddFriend ~= nil end
+    ctx.isFriend = function(name)
+        local target = targetOf(name)
+        if not (target and C_FriendList and C_FriendList.GetFriendInfo) then return false end
+        local ok, info = pcall(C_FriendList.GetFriendInfo, target)
+        return ok and info ~= nil
+    end
+    ctx.addFriend = function(name)
+        local target = targetOf(name)
+        if target and C_FriendList and C_FriendList.AddFriend then C_FriendList.AddFriend(target) end
+    end
+    ctx.hasProfessions = function(name)
+        local key = addon.memberRosterKey(name) or name
+        local profile = key == player and ForeverGuildCharacter or (database and database[key] and database[key].professions)
+        return profile ~= nil and next(profile) ~= nil
+    end
+    ctx.showProfessions = function(name)
+        local key = addon.memberRosterKey(name) or name
+        if uiInCombat() or not roster[key] then return end
+        if not window or not window:IsShown() then toggle() end
+        if not window then return end
+        selected = key
+        if search then search:SetText("") end
+        if window.recipeScroll then window.recipeScroll:SetVerticalScroll(0) end
+        activeTab = "professions"
         refresh()
     end
     ctx.openEvent = function(id)
@@ -5046,9 +5305,21 @@ local function initializePlayer()
     addon.events.lower, addon.identity.lower = utf8Lower, utf8Lower
     -- Character identity is the Blizzard GUID; names are resolved through the guild's member data.
     addon.events.resolve = addon.identity.guidOf
+    -- Same player (own characters, or announced by both sides): sign-ups are one per player, see Events.lua.
+    addon.events.sameplayer = function(a, b) return addon.players.same(a, b) end
+    addon.events.familyOf = function(name) return addon.players.family(name) end
     addon.events.nameOf = function(id) return addon.identity.nameOf(id) end
     addon.identity.selfGUID = UnitGUID and UnitGUID("player") or nil
     player = fullName(UnitFullName("player"))
+    -- Main & twinks: the own character is registered, the chat tag hooks into Blizzard's pre-send notification and
+    -- changes of the assignment are shared (only if the player allowed it) and shown.
+    do
+        local twinks = addon.twinks
+        twinks.onError = function(err) diagnose("ERROR", "chattag", err) end
+        twinks.register(player and player:match("^[^-]+"))
+        if not twinks.install() then diagnose("WARN", "chattag", "Chat tag unavailable: no pre-send notification") end
+        twinks.LISTENERS[#twinks.LISTENERS + 1] = function() publishLink(); queueRefresh() end
+    end
     registered = registerMessagePrefix(prefix)
     roleChannel = registerMessagePrefix(rolePrefix)
     orderChannel = orderBook and registerMessagePrefix(orderBook.prefix)
@@ -5068,6 +5339,7 @@ local function initializePlayer()
     addon.marketUI.attach(addon.marketContext())
     updateGuildShortcut()
     after(5, requestSync)
+    after(12, function() publishLink(true) end)
     queueBackgroundScan(8)
     after(6, maybeShowSetup)
     -- Existing users only get a hint; new accounts see the welcome window once.
@@ -5174,6 +5446,16 @@ local function handleGuildMessage(incomingPrefix, message, channel, sender)
             receive(message, sender)
         end
     elseif incomingPrefix == rolePrefix and memberRoles then
+        if message:sub(1, 2) == "M:" then
+            -- Voluntarily shared main/twink assignment (Twinks.lua); roles are untouched.
+            if addon.twinks.receive(message, sender) then queueRefresh() end
+            return
+        end
+        if message:sub(1, 2) == "F:" then
+            -- Player identity announcement (Players.lua): which own characters the sender vouches for.
+            if addon.players.receive(message, sender) then queueRefresh() end
+            return
+        end
         receiveRole(message, sender)
         if activeTab == "roster" then queueRefresh() end
     end
@@ -5336,6 +5618,16 @@ SlashCmdList.FOREVERGUILD = function(message)
         local state = addon.guildPartners.store(guildKey)
         state.relay = relayName ~= "" and fullName(relayName) or nil
         print((L["ForeverGuild · Relay: %s. Partner guilds need your new connection code afterwards."]):format(state.relay or player))
+        return
+    end
+    local phaseArg = message:match("^calwrite%s*(%a?)$")
+    if phaseArg then
+        -- Blizzard calendar: native writes are released phase by phase after their client acceptance (see EventCalendar.lua)
+        local eventsUI = addon.eventsUI
+        local chosen = phaseArg:upper()
+        if chosen ~= "" and eventsUI and chosen:match("^[ABCD]$") then eventsUI.set("calWritePhase", chosen) end
+        print((L["ForeverGuild · Calendar write phase: %s (A read only, B publish, C update, D participants). Change: /fguild calwrite A|B|C|D"]):format(
+            addon.eventCalendar and addon.eventCalendar.writePhase() or "A"))
         return
     end
     if message == "settings" then

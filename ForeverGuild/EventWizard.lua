@@ -212,6 +212,9 @@ local function newDraft(ctx, opts)
         if draft.starts <= now then draft.starts = UI.dayStart(now) + DAY + 20 * 3600 end
     end
     draft.mode = "plan"
+    -- calendar integration: publish in the Blizzard calendar / take part as the organizer (settings preselect)
+    draft.publishCal = UI.calendar and UI.setting("calPublish") and UI.calendar.available() and true or false
+    if opts.edit then draft.ownerIn = not opts.edit.ownerOut else draft.ownerIn = UI.setting("calSelf") end
     draft.targets = draft.targets or {}
     if #draft.targets == 1 then draft.target = draft.targets[1] end
     local parts = date("*t", draft.starts)
@@ -253,6 +256,7 @@ local function collect()
         fields.slots, fields.size = nil, nil
     end
     fields.coorg = #draft.coorg > 0 and { unpack(draft.coorg) } or nil
+    fields.ownerOut = (not draft.ownerIn) or nil
     return fields
 end
 
@@ -1103,6 +1107,21 @@ local function buildSummary(_, body)
     page.notes:SetPoint("TOPLEFT", page.group, "BOTTOMLEFT", 0, -14)
     page.notes:SetPoint("RIGHT", card, "RIGHT", -18, 0)
     page.notes:SetSpacing(4)
+    -- Calendar publication and own participation (0.9.72), at the lower edge of the summary
+    page.publishCal = CreateFrame("CheckButton", nil, card, "UICheckButtonTemplate")
+    page.publishCal:SetSize(24, 24)
+    page.publishCal:SetPoint("BOTTOMLEFT", 14, 36)
+    page.publishCal:SetScript("OnClick", function(self) wizard.draft.publishCal = self:GetChecked() and true or false end)
+    page.publishCalLabel = text(page.publishCal, "GameFontHighlightSmall")
+    page.publishCalLabel:SetPoint("LEFT", page.publishCal, "RIGHT", 2, 0)
+    page.publishCalLabel:SetText(L["Publish in the Blizzard guild calendar"])
+    page.ownerIn = CreateFrame("CheckButton", nil, card, "UICheckButtonTemplate")
+    page.ownerIn:SetSize(24, 24)
+    page.ownerIn:SetPoint("BOTTOMLEFT", 14, 12)
+    page.ownerIn:SetScript("OnClick", function(self) wizard.draft.ownerIn = self:GetChecked() and true or false end)
+    page.ownerInLabel = text(page.ownerIn, "GameFontHighlightSmall")
+    page.ownerInLabel:SetPoint("LEFT", page.ownerIn, "RIGHT", 2, 0)
+    page.ownerInLabel:SetText(L["Enter myself as participant"])
     -- Banner scenes are 4:1: shown at full width with their own proportions, never stretched.
     card:SetScript("OnSizeChanged", function(_, width)
         local height = math.min(170, math.floor((width - 8) / 4))
@@ -1172,6 +1191,22 @@ local function fillSummary(ctx, fields)
     if fields.desc and fields.desc ~= "" then notes[#notes + 1] = "|cffffd100" .. L["Description"] .. "|r\n" .. fields.desc end
     if fields.req and fields.req ~= "" then notes[#notes + 1] = "|cffffd100" .. L["Requirements"] .. "|r\n" .. fields.req end
     page.notes:SetText(table.concat(notes, "\n\n"))
+    local available, why = false, nil
+    if UI.calendar then available, why = UI.calendar.available() end
+    page.publishCal:SetShown(UI.calendar ~= nil)
+    page.publishCal:SetEnabled(available and true or false)
+    page.publishCal:SetChecked(available and draft.publishCal and true or false)
+    local shade = available and 1 or .5
+    page.publishCalLabel:SetTextColor(shade, shade, shade)
+    if not available and why then
+        page.publishCal:SetScript("OnEnter", function(self)
+            GameTooltip:SetOwner(self, "ANCHOR_RIGHT"); GameTooltip:SetText(why, 1, .82, .24, 1, true); GameTooltip:Show()
+        end)
+        page.publishCal:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    else
+        page.publishCal:SetScript("OnEnter", nil)
+    end
+    page.ownerIn:SetChecked(draft.ownerIn and true or false)
 end
 
 -- Wizard frame -----------------------------------------------------------------------------------------------------
@@ -1488,7 +1523,9 @@ local function build(ctx)
                         if copy.deadline then copy.deadline = copy.starts - (fields.starts - fields.deadline) end
                     end
                     local changes, why = events.edit(other, copy, now)
-                    if changes then events.flush(other, ctx.send, now)
+                    if changes then
+                        events.flush(other, ctx.send, now)
+                        if UI.calendar then pcall(UI.calendar.afterEdit, ctx, other, w.draft.publishCal) end
                     elseif other == ev then w.error:SetText(L[REASONS[why] or "Please check your input."]); return false end
                 end
                 return true
@@ -1515,6 +1552,8 @@ local function build(ctx)
             ctx.legacyClose(w.opts.migrate, true)
         end
         events.flush(ev, ctx.send, now)
+        -- a failing calendar never takes the ForeverGuild event with it: the event is sent before this call
+        if UI.calendar then pcall(UI.calendar.afterCreate, ctx, ev, w.draft.publishCal) end
         w:Hide()
         UI.select(events.id(ev.owner, ev.token))
     end
@@ -1604,12 +1643,27 @@ function UI.openSignup(ctx, ev, preset, entry)
         s.firm:SetScript("OnClick", function() s.state = "in"; s.update() end)
         s.tent:SetScript("OnClick", function() s.state = "tent"; s.update() end)
         s.note = input(s, 410, 60)
-        caption(s, L["Note for the organizer (optional)"], 20, -212)
+        s.noteCaption = caption(s, L["Note for the organizer (optional)"], 20, -212)
         s.note:SetPoint("TOPLEFT", 26, -228)
         s.loot = text(s, "GameFontHighlightSmall", "LEFT", true)
         s.loot:SetPoint("TOPLEFT", 20, -262)
         s.loot:SetPoint("RIGHT", -20, 0)
         UI.color(s.loot, { 1, .86, .55 })
+        -- Participating character (only when the player has more than one known character).
+        s.charTitle = caption(s, L["Participating character"], 20, -66)
+        s.charDrop = CreateFrame("DropdownButton", nil, s, "WowStyle1DropdownTemplate")
+        s.charDrop:SetPoint("TOPLEFT", 20, -82)
+        s.charDrop:SetWidth(430)
+        s.charDrop:SetupMenu(function(_, root)
+            for _, item in ipairs(s.choices or {}) do
+                root:CreateRadio(item.label, function() return s.member == item.guid end,
+                    function() s.member = item.guid; s.pick(true) end, item.guid)
+            end
+        end)
+        s.charNote = text(s, "GameFontHighlightSmall", "LEFT", true)
+        s.charNote:SetPoint("TOPLEFT", s.charDrop, "BOTTOMLEFT", 2, -4)
+        s.charNote:SetPoint("RIGHT", -20, 0)
+        UI.color(s.charNote, { 1, .82, .35 })
         s.hint = text(s, "GameFontDisableSmall", "LEFT", true)
         s.hint:SetPoint("BOTTOMLEFT", 20, 50)
         s.hint:SetPoint("RIGHT", -20, 0)
@@ -1619,10 +1673,11 @@ function UI.openSignup(ctx, ev, preset, entry)
         cancel:SetPoint("BOTTOMLEFT", 18, 16)
         s.ok = ctx.button(s, L["Sign up"], 150, 0, 0, function()
             local current = s.ev
-            local result = events.signUp(current, ctx.player(), { state = s.state, role = current.slots and s.role or nil,
-                alt = s.altString(), note = s.note:GetText(), lootAck = current.lootRev }, ctx.clock())
+            local member = s.member or ctx.player()
+            local result, released = events.signUp(current, ctx.player(), { state = s.state, role = current.slots and s.role or nil,
+                alt = s.altString(), note = s.note:GetText(), lootAck = current.lootRev, member = member }, ctx.clock())
             if result then
-                UI.sendSignup(ctx, current, result)
+                UI.sendSignupResult(ctx, current, member, result, released)
                 s:Hide()
             else
                 s.hint:SetText(L["Sign-up is not possible right now (closed, past or no place for this role)."])
@@ -1653,36 +1708,112 @@ function UI.openSignup(ctx, ev, preset, entry)
     end
     local s = signup
     s.ev = ev
+    local me = ctx.player()
+    -- The positions below the character picker move down when the picker is shown.
+    if not s.moves then
+        s.moves = { { s.roleTitle, 20, -66 }, { s.noRoles, 20, -90, true }, { s.firm, 20, -184 }, { s.tent, 200, -184 },
+            { s.noteCaption, 20, -212 }, { s.note, 26, -228 }, { s.loot, 20, -262, true } }
+        for index, role in ipairs(ROLE_KEYS) do s.moves[#s.moves + 1] = { s.roles[role], 26 + (index - 1) * 140, -84 } end
+    end
+    s.layout = function(shift)
+        for _, move in ipairs(s.moves) do
+            local frame = move[1]
+            frame:ClearAllPoints()
+            frame:SetPoint("TOPLEFT", s, "TOPLEFT", move[2], move[3] - shift)
+            if move[4] then frame:SetPoint("RIGHT", s, "RIGHT", -20, 0) end
+        end
+        s:SetHeight(390 + shift)
+    end
     s.title:SetText(UI.titleOf(ev))
     local info = UI.categoryLabel(ev) .. " · " .. UI.when(ev.starts, ctx.clock())
     if ev.req then info = info .. "\n" .. L["Requirements: %s"]:format(ev.req) end
     s.info:SetText(info)
-    local mine = ev.signups[ctx.player()]
-    local preferred = UI.setting("prefRoles")
-    local myRoles = ctx.myRoles()
-    s.role = (entry and entry.role) or (mine and mine.state ~= "out" and mine.role)
-        or (preferred ~= "" and preferred) or myRoles:sub(1, 1)
-    if ev.slots and (s.role == "" or not s.role or (ev.slots[s.role] or 0) == 0) then
-        s.role = nil
-        for _, role in ipairs(ROLE_KEYS) do
-            if not s.role and ev.slots[role] > 0 and (myRoles == "" or myRoles:find(role, 1, true)) then s.role = role end
+
+    -- Characters of the player: the current one is preselected for a new sign-up, the signed-up one for a change.
+    local active = events.signupsOfPlayer(ev, me)
+    local roster = ev.rosterCache or events.roster(ev)
+    local statusOf = {}
+    for _, row in ipairs(roster.entries) do statusOf[row.name] = row.realStatus or row.status end
+    s.choices = {}
+    for _, item in ipairs(addon.players and addon.players.ownCharacters() or {}) do
+        local icons = ""
+        if item.role == "main" then icons = "|TInterface\\GroupFrame\\UI-Group-LeaderIcon:14|t " end
+        local coords = _G.CLASS_ICON_TCOORDS and item.classFile and _G.CLASS_ICON_TCOORDS[item.classFile]
+        if coords then
+            icons = icons .. ("|TInterface\\GLUES\\CHARACTERCREATE\\UI-CHARACTERCREATE-CLASSES:14:14:0:0:256:256:%d:%d:%d:%d|t "):format(
+                coords[1] * 256, coords[2] * 256, coords[3] * 256, coords[4] * 256)
         end
-        for _, role in ipairs(ROLE_KEYS) do if not s.role and ev.slots[role] > 0 then s.role = role end end
+        local parts = { item.name }
+        if item.role == "main" then parts[#parts + 1] = L["Main character"] elseif item.role == "twink" then parts[#parts + 1] = L["Twink"] end
+        if item.level then parts[#parts + 1] = L["Level"] .. " " .. item.level end
+        local ok, letters = pcall(function() return item.current and ctx.myRoles() or ctx.memberRoles(item.guid) end)
+        if ok and letters and letters ~= "" then
+            local names = {}
+            for role in letters:gmatch("[THD]") do names[#names + 1] = L[UI.ROLE_NAMES[role]] end
+            parts[#parts + 1] = table.concat(names, "/")
+        end
+        local label = icons .. table.concat(parts, " · ")
+        if statusOf[item.guid] and statusOf[item.guid] ~= "out" then label = label .. "  |cff73dc73(" .. L["signed up"] .. ")|r" end
+        s.choices[#s.choices + 1] = { guid = item.guid, label = label, item = item }
     end
-    s.state = preset or (mine and mine.state ~= "out" and mine.state) or "in"
-    for _, role in ipairs(ROLE_KEYS) do
-        local alt = (mine and mine.alt or "")
-        if not mine and myRoles:find(role, 1, true) and role ~= s.role then alt = alt .. role end
-        s.alts[role]:SetChecked(alt:find(role, 1, true) ~= nil)
+    local showPicker = #s.choices >= 2
+    s.pick = function(changed)
+        local member = s.member
+        local mine = ev.signups[member]
+        local source = (mine and mine.state ~= "out" and mine) or (active[1] and active[1].signup) or nil
+        local preferred = UI.setting("prefRoles")
+        local myRoles = member == me and ctx.myRoles() or ctx.memberRoles(member) or ""
+        if not changed or not s.roleTouched then
+            s.role = (source and source.role) or (preferred ~= "" and preferred) or myRoles:sub(1, 1)
+            if ev.slots and (s.role == "" or not s.role or (ev.slots[s.role] or 0) == 0) then
+                s.role = nil
+                for _, role in ipairs(ROLE_KEYS) do
+                    if not s.role and ev.slots[role] > 0 and (myRoles == "" or myRoles:find(role, 1, true)) then s.role = role end
+                end
+                for _, role in ipairs(ROLE_KEYS) do if not s.role and ev.slots[role] > 0 then s.role = role end end
+            end
+        end
+        for _, role in ipairs(ROLE_KEYS) do
+            local alt = (source and source.alt or "")
+            if not source and myRoles:find(role, 1, true) and role ~= s.role then alt = alt .. role end
+            s.alts[role]:SetChecked(alt:find(role, 1, true) ~= nil)
+        end
+        if not changed then
+            s.state = s.preset or (source and source.state) or "in"
+            s.note:SetText(source and source.note or "")
+        end
+        -- What changes: the sign-ups of the other characters are replaced, a confirmed place has to be confirmed again.
+        local lines, confirmed = {}, false
+        for _, other in ipairs(active) do
+            if not events.same(other.member, member) then
+                local who = ctx.displayName and ctx.displayName(other.member) or tostring(other.member)
+                lines[#lines + 1] = L["You are already signed up with %s. That sign-up is withdrawn and replaced by this one."]:format(who)
+                if statusOf[other.member] == "confirmed" or statusOf[other.member] == "attended" then confirmed = true end
+            end
+        end
+        if confirmed then lines[#lines + 1] = L["The organizer has to confirm the new character again."] end
+        if #active > 1 then lines[#lines + 1] = L["Several of your characters are signed up. Choose the one that takes part."] end
+        s.charNote:SetText(table.concat(lines, "\n"))
+        s.ok:SetText((mine and mine.state ~= "out") and L["Save sign-up"] or (#active > 0 and L["Change character"] or L["Sign up"]))
+        s.update()
     end
-    s.note:SetText(mine and mine.state ~= "out" and mine.note or "")
+    s.preset = preset
+    s.member = (active[1] and active[1].member) or me
+    for _, choice in ipairs(s.choices) do if events.same(choice.guid, s.member) then s.member = choice.guid end end
+    s.roleTouched = false
+    s.charTitle:SetShown(showPicker)
+    s.charDrop:SetShown(showPicker)
+    s.charNote:SetShown(showPicker)
+    s.layout(showPicker and 72 or 0)
+    if showPicker and s.charDrop.GenerateMenu then s.charDrop:GenerateMenu() end
+    s.pick(false)
+    if entry and entry.role then s.role = entry.role end
     if ev.loot then
         s.loot:SetText(L["Loot agreement: %s"]:format(L[UI.LOOT_LABELS[ev.loot.rule]] .. (ev.loot.text and (" – " .. ev.loot.text) or ""))
             .. "\n" .. L["By signing up you accept this agreement."])
     else
         s.loot:SetText("")
     end
-    s.ok:SetText(mine and mine.state ~= "out" and L["Save sign-up"] or L["Sign up"])
     s.hint:SetText(L["Your sign-up counts as confirmed once the organizer’s client has confirmed it. ForeverGuild never invites you to a group automatically."])
     s.update()
     s:Show()

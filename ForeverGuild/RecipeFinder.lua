@@ -1359,6 +1359,12 @@ function finder.create(parent, ctx, opts)
                 GameTooltip:AddLine(L["Recipes last synced: %s"]:format(date("%d.%m.%Y %H:%M", entry.updated)), .8, .8, .8, true)
             end
             if member and member.zone and member.online then GameTooltip:AddLine(member.zone, .8, .8, .8) end
+            -- Other characters of the same player (assignments chosen by the player); recipes stay with each character.
+            for _, other in ipairs(ctx.linked and ctx.linked(entry.name) or {}) do
+                if other.online then
+                    GameTooltip:AddLine(L["Linked character online: %s (%s)"]:format(other.name, L[other.role]), .55, .82, 1, true)
+                end
+            end
             GameTooltip:Show()
         end)
         row:SetScript("OnLeave", function() GameTooltip:Hide() end)
@@ -1387,6 +1393,16 @@ function finder.create(parent, ctx, opts)
         row.cells[2]:SetText(entry.online and L["Online"] or L["Offline"])
         if entry.online then row.cells[2]:SetTextColor(GREEN[1], GREEN[2], GREEN[3])
         else row.cells[2]:SetTextColor(MUTED[1], MUTED[2], MUTED[3]) end
+        if not entry.online and ctx.linked then
+            -- The crafter is offline, another character of the same player is online: said, not merged.
+            for _, other in ipairs(ctx.linked(entry.name)) do
+                if other.online then
+                    row.cells[2]:SetText(L["Linked"])
+                    row.cells[2]:SetTextColor(GOLD[1], GOLD[2], GOLD[3])
+                    break
+                end
+            end
+        end
         local stale = entry.updated and time() - entry.updated > STALE
         row.cells[3]:SetText(entry.own and L["Current"] or formatDate(entry.updated))
         if stale then row.cells[3]:SetTextColor(1, .55, .25) else row.cells[3]:SetTextColor(.92, .88, .80) end
